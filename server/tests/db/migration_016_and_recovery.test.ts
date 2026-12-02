@@ -266,11 +266,15 @@ describe('Migration 016, Non-Superuser FORCE RLS & Recovery API Suite', () => {
       /ABORTED|non-empty|Aborting rollback/i
     );
 
-    // Clean down -> up round-trip verified on fresh migrated database without immutable ledger entries
+    // Clean down -> up round-trip verified in LIFO dependency order on fresh migrated database without immutable ledger entries
     const cleanDb = await startTestDb();
     try {
+      await applyMigrationFile(cleanDb.pool, '018_audit_remediation_hardening.down.sql', cleanDb.usesPostgisShim);
+      await applyMigrationFile(cleanDb.pool, '017_mobile_112_screens_features.down.sql', cleanDb.usesPostgisShim);
       await applyMigrationFile(cleanDb.pool, '016_full_stack_recovery_and_hardening.down.sql', cleanDb.usesPostgisShim);
       await applyMigrationFile(cleanDb.pool, '016_full_stack_recovery_and_hardening.sql', cleanDb.usesPostgisShim);
+      await applyMigrationFile(cleanDb.pool, '017_mobile_112_screens_features.sql', cleanDb.usesPostgisShim);
+      await applyMigrationFile(cleanDb.pool, '018_audit_remediation_hardening.sql', cleanDb.usesPostgisShim);
     } finally {
       await cleanDb.stop();
     }

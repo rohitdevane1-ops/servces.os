@@ -41,7 +41,7 @@ const createServiceSchema = z.object({
   checklistItems: z.array(z.string().trim().min(1).max(200)).max(50).default([]),
   isSurgeEligible: z.boolean().default(true),
   requiresPin: z.boolean().default(true),
-  tiers: z.array(pricingTierSchema).optional(),
+  tiers: z.array(pricingTierSchema).max(20).optional(),
 });
 
 const updateServiceSchema = z.object({
@@ -55,7 +55,7 @@ const updateServiceSchema = z.object({
   checklistItems: z.array(z.string().trim().min(1).max(200)).max(50).optional(),
   isSurgeEligible: z.boolean().optional(),
   requiresPin: z.boolean().optional(),
-  tiers: z.array(pricingTierSchema).optional(),
+  tiers: z.array(pricingTierSchema).max(20).optional(),
 });
 
 export async function serviceRoutes(fastify: FastifyInstance) {
@@ -262,6 +262,10 @@ export async function serviceRoutes(fastify: FastifyInstance) {
     const requestId = request.id || `req_${Date.now()}`;
     const tenantId = request.tenantId;
     const { categoryId, categorySlug, search, popularOnly } = request.query as any;
+    const limitParsed = z.coerce.number().int().min(1).max(200).safeParse((request.query as any)?.limit ?? 200);
+    const offsetParsed = z.coerce.number().int().min(0).max(10000).safeParse((request.query as any)?.offset ?? 0);
+    const limitVal = limitParsed.success ? limitParsed.data : 200;
+    const offsetVal = offsetParsed.success ? offsetParsed.data : 0;
 
     let queryText = `
       SELECT s.id, s.category_id, s.name, s.slug, s.description, s.base_price_cents,
@@ -311,7 +315,8 @@ export async function serviceRoutes(fastify: FastifyInstance) {
       paramIndex++;
     }
 
-    queryText += ` ORDER BY s.is_popular DESC, s.name ASC`;
+    queryText += ` ORDER BY s.is_popular DESC, s.name ASC LIMIT $${paramIndex++} OFFSET $${paramIndex++}`;
+    params.push(limitVal, offsetVal);
 
     const res = await tenantQuery(queryText, params, tenantId);
 

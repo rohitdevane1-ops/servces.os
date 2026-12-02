@@ -19,6 +19,8 @@ import {
 } from '../../utils/mediaSigning.js';
 import { computeTaxAndCommissionSplit } from '../finances/ledgerMath.js';
 
+const PG_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 const createBookingSchema = z.object({
   serviceId: z.string().uuid(),
   customerId: z.string().uuid().optional(),
@@ -126,21 +128,30 @@ export async function bookingRoutes(fastify: FastifyInstance) {
         'SELECT user_id FROM customer_profiles WHERE user_id = $1 AND tenant_id = $2',
         [userId, tenantId]
       );
+      const trimmedPhone = customerPhone?.trim() || null;
       if (custRes.rows.length === 0) {
         const resolvedName = (customerName && customerName.trim()) || targetCustomerEmail.split('@')[0];
         await client.query(
-          `INSERT INTO customer_profiles (user_id, tenant_id, full_name, phone_number, default_address_text)
-           VALUES ($1, $2, $3, $4, $5)`,
-          [userId, tenantId, resolvedName, customerPhone?.trim() || null, addressText]
+          `INSERT INTO customer_profiles (user_id, tenant_id, full_name, default_address_text)
+           VALUES ($1, $2, $3, $4)`,
+          [userId, tenantId, resolvedName, addressText]
         );
-      } else if ((callerRole === 'ADMIN' || callerRole === 'STAFF') && (customerName || customerPhone)) {
+      } else if ((callerRole === 'ADMIN' || callerRole === 'STAFF') && customerName?.trim()) {
         await client.query(
           `UPDATE customer_profiles
            SET full_name = COALESCE($3, full_name),
-               phone_number = COALESCE($4, phone_number),
                updated_at = NOW()
            WHERE user_id = $1 AND tenant_id = $2`,
-          [userId, tenantId, customerName?.trim() || null, customerPhone?.trim() || null]
+          [userId, tenantId, customerName.trim()]
+        );
+      }
+      if (trimmedPhone) {
+        await client.query(
+          `UPDATE users
+           SET phone = COALESCE($2, phone),
+               updated_at = NOW()
+           WHERE id = $1 AND tenant_id = $3`,
+          [userId, trimmedPhone, tenantId]
         );
       }
 
@@ -324,6 +335,9 @@ export async function bookingRoutes(fastify: FastifyInstance) {
   }, async (request, reply) => {
     const requestId = request.id || `req_${Date.now()}`;
     const { id } = request.params as any;
+    if (typeof id !== 'string' || !PG_UUID_RE.test(id)) {
+      return reply.status(400).send(errorResponse('VALIDATION_ERROR', 'Invalid booking ID.', requestId));
+    }
     const tenantId = request.tenantId;
     const callerId = request.user?.id;
     const callerRole = request.user?.role;
@@ -408,6 +422,9 @@ export async function bookingRoutes(fastify: FastifyInstance) {
   }, async (request, reply) => {
     const requestId = request.id || `req_${Date.now()}`;
     const { id } = request.params as any;
+    if (typeof id !== 'string' || !PG_UUID_RE.test(id)) {
+      return reply.status(400).send(errorResponse('VALIDATION_ERROR', 'Invalid booking ID.', requestId));
+    }
     const tenantId = request.tenantId;
     const callerId = request.user?.id;
     const callerRole = request.user?.role;
@@ -614,9 +631,12 @@ export async function bookingRoutes(fastify: FastifyInstance) {
 
     let queryText = `
       SELECT b.id, b.booking_reference, b.status, b.priority, b.scheduled_start,
+             b.customer_id, b.service_id,
              s.name as service_name, s.base_price_cents, sc.name as category_name,
              cp.full_name as customer_name, u_cust.phone as customer_phone,
              ca.address_line1 as customer_address, ca.city as customer_city,
+             ca.access_instructions,
+             ST_Y(ca.location::geometry) AS latitude, ST_X(ca.location::geometry) AS longitude,
              pp.full_name as technician_name, b.assigned_provider_id,
              i.total_amount_cents, i.status as payment_status
       FROM bookings b
@@ -691,6 +711,9 @@ export async function bookingRoutes(fastify: FastifyInstance) {
   }, async (request, reply) => {
     const requestId = request.id || `req_${Date.now()}`;
     const { id } = request.params as any;
+    if (typeof id !== 'string' || !PG_UUID_RE.test(id)) {
+      return reply.status(400).send(errorResponse('VALIDATION_ERROR', 'Invalid booking ID.', requestId));
+    }
     const tenantId = request.tenantId;
     const userRole = request.user!.role;
     const userId = request.user!.id;
@@ -800,6 +823,9 @@ export async function bookingRoutes(fastify: FastifyInstance) {
   }, async (request, reply) => {
     const requestId = request.id || `req_${Date.now()}`;
     const { id } = request.params as any;
+    if (typeof id !== 'string' || !PG_UUID_RE.test(id)) {
+      return reply.status(400).send(errorResponse('VALIDATION_ERROR', 'Invalid booking ID.', requestId));
+    }
     const parsed = verifyPinSchema.safeParse(request.body);
 
     if (!parsed.success) {
@@ -1022,6 +1048,9 @@ export async function bookingRoutes(fastify: FastifyInstance) {
   }, async (request, reply) => {
     const requestId = request.id || `req_${Date.now()}`;
     const { id } = request.params as any;
+    if (typeof id !== 'string' || !PG_UUID_RE.test(id)) {
+      return reply.status(400).send(errorResponse('VALIDATION_ERROR', 'Invalid booking ID.', requestId));
+    }
     const parsed = completeWorkOrderSchema.safeParse(request.body);
 
     if (!parsed.success) {
@@ -1429,7 +1458,14 @@ export async function bookingRoutes(fastify: FastifyInstance) {
   }, async (request, reply) => {
     const requestId = request.id || `req_${Date.now()}`;
     const { id } = request.params as any;
-    const { reason } = (request.body as any) || {};
+    if (typeof id !== 'string' || !PG_UUID_RE.test(id)) {
+      return reply.status(400).send(errorResponse('VALIDATION_ERROR', 'Invalid booking ID.', requestId));
+    }
+    const cancelParsed = z.object({ reason: z.string().trim().max(500).optional() }).safeParse(request.body || {});
+    if (!cancelParsed.success) {
+      return reply.status(400).send(errorResponse('VALIDATION_ERROR', 'Cancellation reason must be at most 500 characters.', requestId));
+    }
+    const { reason } = cancelParsed.data;
     const tenantId = request.tenantId;
     const userRole = request.user!.role;
     const userId = request.user!.id;
@@ -1672,7 +1708,7 @@ export async function bookingRoutes(fastify: FastifyInstance) {
   }, async (request, reply) => {
     const requestId = request.id || `req_${Date.now()}`;
     const { id } = request.params as { id: string };
-    if (!z.string().uuid().safeParse(id).success) {
+    if (typeof id !== 'string' || !PG_UUID_RE.test(id)) {
       return reply.status(400).send(errorResponse('VALIDATION_ERROR', 'Invalid booking ID.', requestId));
     }
 
@@ -1820,7 +1856,7 @@ export async function bookingRoutes(fastify: FastifyInstance) {
   }, async (request, reply) => {
     const requestId = request.id || `req_${Date.now()}`;
     const { id } = request.params as { id: string };
-    if (!z.string().uuid().safeParse(id).success) {
+    if (typeof id !== 'string' || !PG_UUID_RE.test(id)) {
       return reply.status(400).send(errorResponse('VALIDATION_ERROR', 'Invalid booking ID.', requestId));
     }
 
@@ -1878,7 +1914,8 @@ export async function bookingRoutes(fastify: FastifyInstance) {
         `SELECT p.user_id, p.full_name, p.is_verified, p.is_active AS profile_active, u.is_active AS user_active
          FROM provider_profiles p
          JOIN users u ON u.id = p.user_id AND u.tenant_id = p.tenant_id
-         WHERE p.user_id = $1 AND p.tenant_id = $2`,
+         WHERE p.user_id = $1 AND p.tenant_id = $2
+         FOR UPDATE OF p`,
         [providerId, tenantId]
       );
 
@@ -2005,6 +2042,9 @@ export async function bookingRoutes(fastify: FastifyInstance) {
   }, async (request, reply) => {
     const requestId = request.id || `req_${Date.now()}`;
     const { id } = request.params as { id: string };
+    if (typeof id !== 'string' || !PG_UUID_RE.test(id)) {
+      return reply.status(400).send(errorResponse('VALIDATION_ERROR', 'Invalid booking ID.', requestId));
+    }
     const tenantId = request.tenantId;
     const callerId = request.user!.id;
     const callerRole = request.user!.role;
@@ -2067,6 +2107,9 @@ export async function bookingRoutes(fastify: FastifyInstance) {
   }, async (request, reply) => {
     const requestId = request.id || `req_${Date.now()}`;
     const { id } = request.params as { id: string };
+    if (typeof id !== 'string' || !PG_UUID_RE.test(id)) {
+      return reply.status(400).send(errorResponse('VALIDATION_ERROR', 'Invalid booking ID.', requestId));
+    }
     const tenantId = request.tenantId;
     const callerId = request.user!.id;
     const callerRole = request.user!.role;

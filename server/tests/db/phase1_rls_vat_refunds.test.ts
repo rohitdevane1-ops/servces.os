@@ -300,10 +300,17 @@ describe('Phase 1 Gate: Non-Superuser FORCE RLS, Universal 2030 Tax Accounting, 
     });
     assert.equal(logoutRes.statusCode, 200, logoutRes.body);
 
+    const revokedMeRes = await app.inject({
+      method: 'GET',
+      url: '/api/v1/auth/me',
+      headers: { authorization: `Bearer ${custAccess}`, 'x-tenant-id': worldA.tenantId },
+    });
+    assert.equal(revokedMeRes.statusCode, 401);
+
     // Technician online GPS ping
     const techAuth = bearer(worldA.techId, 'TECHNICIAN', worldA.tenantId, 'tech@uae-co.test');
     const adminAuth = bearer(worldA.adminId, 'ADMIN', worldA.tenantId, 'admin@uae-co.test');
-    const custAuth = `Bearer ${custAccess}`;
+    const custAuth = bearer(worldA.customerId, 'CUSTOMER', worldA.tenantId, 'cust@uae-co.test');
 
     const pingRes = await app.inject({
       method: 'POST',

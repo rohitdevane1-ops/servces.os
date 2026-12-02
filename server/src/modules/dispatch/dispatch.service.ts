@@ -66,6 +66,17 @@ export async function broadcastBookingToNearbyProviders(
        AND pl.duty_status = 'ONLINE'
        AND pl.location IS NOT NULL
        AND ST_DWithin(pl.location, ca.location, $3)
+       AND NOT EXISTS (
+         SELECT 1 FROM bookings ab
+         WHERE ab.tenant_id = $1 AND ab.assigned_provider_id = pp.user_id
+           AND ab.status IN ('ASSIGNED', 'EN_ROUTE', 'ON_SITE')
+       )
+       AND NOT EXISTS (
+         SELECT 1 FROM technician_leave_requests lr
+         WHERE lr.tenant_id = $1 AND lr.technician_user_id = pp.user_id
+           AND lr.status = 'APPROVED'
+           AND CURRENT_DATE BETWEEN lr.start_date AND lr.end_date
+       )
      ORDER BY ST_Distance(pl.location, ca.location) ASC
      LIMIT $4`,
     [tenantId, bk.address_id, radiusMeters, maxProviders]

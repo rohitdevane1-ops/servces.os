@@ -10,11 +10,22 @@ async function start() {
   const shutdown = async (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
+    const hardTimer = setTimeout(() => {
+      app.log.error({ signal }, 'Forced exit after graceful shutdown timeout');
+      process.exit(1);
+    }, 10_000);
+    hardTimer.unref();
+
     app.log.info({ signal }, 'Shutting down server and outbox worker...');
-    await outboxWorker.stop();
-    await app.close();
-    await pool.end();
-    process.exit(0);
+    try {
+      await app.close();
+      await outboxWorker.stop();
+      await pool.end();
+      process.exit(0);
+    } catch (err) {
+      app.log.error(err, 'Error during graceful shutdown');
+      process.exit(1);
+    }
   };
 
   process.on('SIGINT', () => void shutdown('SIGINT'));
@@ -32,10 +43,14 @@ async function start() {
     console.log(` Health Check: http://${env.HOST}:${env.PORT}/health             `);
     console.log(`================================================================`);
   } catch (err) {
-    await outboxWorker.stop();
     app.log.error(err);
+    await outboxWorker.stop().catch(() => {});
+    await pool.end().catch(() => {});
     process.exit(1);
   }
 }
 
-start();
+start().catch((err) => {
+  console.error('Fatal server startup failure:', err);
+  process.exit(1);
+});

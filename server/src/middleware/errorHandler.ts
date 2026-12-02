@@ -83,9 +83,9 @@ export function errorHandler(error: FastifyError, request: FastifyRequest, reply
 
   // Map common PostgreSQL input/constraint errors to proper 4xx codes instead of 500
   const pgCode = (error as any)?.code;
-  if (pgCode === '22P02' || pgCode === '22007') {
+  if (pgCode === '22P02' || pgCode === '22007' || pgCode === '22001' || pgCode === '22003' || pgCode === '23502') {
     return reply.status(400).send(
-      errorResponse('INVALID_IDENTIFIER', 'Invalid identifier or date format provided.', requestId)
+      errorResponse('INVALID_IDENTIFIER', 'Invalid input length, numeric range, identifier, or date format provided.', requestId)
     );
   }
   if (pgCode === '23505') {

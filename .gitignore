@@ -39,7 +39,15 @@ yarn-error.log*
 # Local env files
 .env*.local
 .env
+.env.*
+!.env.example
 .env.production
+
+# Mobile build artifacts & keystores
+*.apk
+*.aab
+*.keystore
+*.jks
 
 # Vercel
 .vercel

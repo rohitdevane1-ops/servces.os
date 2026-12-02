@@ -4,10 +4,13 @@ import crypto from 'node:crypto';
 import { FastifyInstance } from 'fastify';
 import { env } from '../../config/env.js';
 import { authenticate } from '../../middleware/rbac.js';
+import { blockInDemoMode } from '../../middleware/demoGuard.js';
 import { successResponse, errorResponse } from '../../types/envelope.js';
-import { signUploadPath } from '../../utils/mediaSigning.js';
+import { signUploadPath, verifyUploadSignature } from '../../utils/mediaSigning.js';
 
 const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
+const MAX_TENANT_UPLOAD_FILES = 500;
+const MAX_TENANT_UPLOAD_BYTES = 250 * 1024 * 1024;
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SAFE_FILENAME_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(jpg|png|webp|pdf)$/i;
 
@@ -56,7 +59,7 @@ function detectMagicMime(buf: Buffer): { mimeType: string; ext: string } | null 
 export async function uploadsRoutes(fastify: FastifyInstance) {
   // 1. Authenticated Multipart Media Upload (Strict MIME + Magic-Byte Check + Signed URL)
   fastify.post('/', {
-    preHandler: [authenticate],
+    preHandler: [authenticate, blockInDemoMode('Uploading media files')],
     config: { rateLimit: { max: 20, timeWindow: '1 minute' } },
     schema: {
       tags: ['Uploads & Media'],
@@ -132,6 +135,29 @@ export async function uploadsRoutes(fastify: FastifyInstance) {
     const filename = `${crypto.randomUUID()}${detected.ext}`;
     const tenantDir = path.resolve(getUploadRoot(), tenantId);
     await fs.mkdir(tenantDir, { recursive: true });
+
+    // Per-tenant disk quota protection against storage exhaustion
+    try {
+      const existingFiles = await fs.readdir(tenantDir);
+      if (existingFiles.length >= MAX_TENANT_UPLOAD_FILES) {
+        return reply.status(413).send(
+          errorResponse('UPLOAD_QUOTA_EXCEEDED', 'Tenant media storage file quota reached.', requestId)
+        );
+      }
+      let usedBytes = 0;
+      for (const f of existingFiles) {
+        const st = await fs.stat(path.join(tenantDir, f)).catch(() => null);
+        if (st?.isFile()) usedBytes += st.size;
+      }
+      if (usedBytes + buffer.length > MAX_TENANT_UPLOAD_BYTES) {
+        return reply.status(413).send(
+          errorResponse('UPLOAD_QUOTA_EXCEEDED', 'Tenant media storage byte quota exceeded.', requestId)
+        );
+      }
+    } catch {
+      // Directory freshly created
+    }
+
     const targetPath = path.join(tenantDir, filename);
     await fs.writeFile(targetPath, buffer);
 
@@ -175,10 +201,7 @@ export async function uploadsRoutes(fastify: FastifyInstance) {
       );
     }
 
-    const expectedSig = signUploadPath(tenantId, filename, expNum);
-    const actualBuf = Buffer.from(sig, 'utf8');
-    const expectedBuf = Buffer.from(expectedSig, 'utf8');
-    if (actualBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(actualBuf, expectedBuf)) {
+    if (!verifyUploadSignature(tenantId, filename, expNum, sig)) {
       return reply.status(403).send(
         errorResponse('INVALID_OR_EXPIRED_SIGNATURE', 'Media URL signature verification failed.', requestId)
       );

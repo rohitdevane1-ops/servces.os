@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import { z } from 'zod';
 import { pool } from '../../database/pool.js';
 import { migrateUp } from '../../database/migrate.js';
-import { AuthService } from '../auth/auth.service.js';
+import { AuthService, sanitizeIpAddress } from '../auth/auth.service.js';
 import { successResponse, errorResponse } from '../../types/envelope.js';
 import { env } from '../../config/env.js';
 import { blockInDemoMode, isDemoModeEnabled } from '../../middleware/demoGuard.js';
@@ -58,10 +58,21 @@ export async function installerRoutes(fastify: FastifyInstance) {
          LIMIT 1`
       );
       const row = res.rows[0];
+      const installerLocked = Boolean(row?.installer_completed_at);
+      if (installerLocked && env.NODE_ENV === 'production') {
+        return reply.status(200).send(
+          successResponse({
+            provisioned: true,
+            installerLocked: true,
+            demoMode: isDemoModeEnabled(),
+          }, requestId)
+        );
+      }
+
       let migrations: Array<{ id: number; filename: string; appliedAt: string }> = [];
       try {
         const migRes = await pool.query<{ id: number; filename: string; applied_at: Date }>(
-          'SELECT id, filename, applied_at FROM _schema_migrations ORDER BY id ASC'
+          'SELECT id, name AS filename, applied_at FROM _schema_migrations ORDER BY id ASC'
         );
         migrations = migRes.rows.map((m) => ({
           id: Number(m.id),
@@ -74,7 +85,7 @@ export async function installerRoutes(fastify: FastifyInstance) {
       return reply.status(200).send(
         successResponse({
           provisioned: Boolean(row),
-          installerLocked: Boolean(row?.installer_completed_at),
+          installerLocked,
           demoMode: isDemoModeEnabled(),
           migrations,
           tenant: row
@@ -178,7 +189,13 @@ export async function installerRoutes(fastify: FastifyInstance) {
     } catch (migErr: any) {
       request.log.error(migErr);
       return reply.status(500).send(
-        errorResponse('MIGRATION_ERROR', `Failed applying database migrations: ${migErr.message}`, requestId)
+        errorResponse(
+          'MIGRATION_ERROR',
+          env.NODE_ENV === 'production'
+            ? 'Failed applying database migrations. Check server logs.'
+            : `Failed applying database migrations: ${migErr.message}`,
+          requestId
+        )
       );
     }
 
@@ -297,20 +314,27 @@ export async function installerRoutes(fastify: FastifyInstance) {
       await client.query(
         `INSERT INTO installer_provision_logs (tenant_id, provisioned_admin_email, client_ip, environment_signature)
          VALUES ($1, $2, $3, $4)`,
-        [tenantId, data.adminEmail, request.ip, process.platform]
+        [tenantId, data.adminEmail, sanitizeIpAddress(request.ip), process.platform]
       );
 
       await client.query('COMMIT');
 
       // J. Issue Administrator Tokens
+      const sessionMeta = await AuthService.createSessionWithMeta(
+        adminUserId,
+        tenantId,
+        request.ip,
+        request.headers['user-agent']
+      );
       const accessToken = AuthService.generateAccessToken({
         id: adminUserId,
         role: 'ADMIN',
         tenantId,
         email: data.adminEmail,
+        sessionId: sessionMeta.sessionId,
       });
 
-      const refreshToken = await AuthService.createSession(adminUserId, tenantId, request.ip, request.headers['user-agent']);
+      const refreshToken = sessionMeta.refreshToken;
 
       reply.setCookie('refresh_token', refreshToken, {
         path: '/api/v1/auth',

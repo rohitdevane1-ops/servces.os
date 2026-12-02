@@ -11,6 +11,7 @@ export interface TechnicianEarningsSummary {
   totalEarnedCents: number;
   totalDisbursedCents: number;
   unpaidBalanceCents: number;
+  netBalanceCents: number;
   recentPayouts: Array<{
     id: string;
     amountCents: number;
@@ -66,14 +67,14 @@ export async function getTechnicianEarningsSummary(
        COALESCE(SUM(CASE WHEN b.status = 'COMPLETED' AND i.status IN ('PAID', 'PARTIALLY_REFUNDED')
          THEN GREATEST(
            0,
-           ROUND(
-             (GREATEST(0, i.total_amount_cents - COALESCE(i.tax_total_cents, 0))::numeric * GREATEST(0, i.total_amount_cents - COALESCE(i.refunded_amount_cents, 0))::numeric)
+           (GREATEST(0, i.total_amount_cents - COALESCE(i.refunded_amount_cents, 0)) - ROUND(
+             (COALESCE(i.tax_total_cents, 0)::numeric * GREATEST(0, i.total_amount_cents - COALESCE(i.refunded_amount_cents, 0))::numeric)
              / GREATEST(1, i.total_amount_cents)::numeric
-           ) - ROUND(
-             ROUND(
-               (GREATEST(0, i.total_amount_cents - COALESCE(i.tax_total_cents, 0))::numeric * GREATEST(0, i.total_amount_cents - COALESCE(i.refunded_amount_cents, 0))::numeric)
+           )) - ROUND(
+             (GREATEST(0, i.total_amount_cents - COALESCE(i.refunded_amount_cents, 0)) - ROUND(
+               (COALESCE(i.tax_total_cents, 0)::numeric * GREATEST(0, i.total_amount_cents - COALESCE(i.refunded_amount_cents, 0))::numeric)
                / GREATEST(1, i.total_amount_cents)::numeric
-             ) * COALESCE(i.commission_bps_snapshot, t.default_platform_commission_bps, 1500) / 10000.0
+             )) * COALESCE(i.commission_bps_snapshot, t.default_platform_commission_bps, 1500) / 10000.0
            )
          )
          ELSE 0 END), 0)::bigint
@@ -123,14 +124,14 @@ export async function getTechnicianEarningsSummary(
               CASE WHEN i.id IS NOT NULL AND i.status IN ('PAID', 'PARTIALLY_REFUNDED')
                 THEN GREATEST(
                   0,
-                  ROUND(
-                    (GREATEST(0, i.total_amount_cents - COALESCE(i.tax_total_cents, 0))::numeric * GREATEST(0, i.total_amount_cents - COALESCE(i.refunded_amount_cents, 0))::numeric)
+                  (GREATEST(0, i.total_amount_cents - COALESCE(i.refunded_amount_cents, 0)) - ROUND(
+                    (COALESCE(i.tax_total_cents, 0)::numeric * GREATEST(0, i.total_amount_cents - COALESCE(i.refunded_amount_cents, 0))::numeric)
                     / GREATEST(1, i.total_amount_cents)::numeric
-                  ) - ROUND(
-                    ROUND(
-                      (GREATEST(0, i.total_amount_cents - COALESCE(i.tax_total_cents, 0))::numeric * GREATEST(0, i.total_amount_cents - COALESCE(i.refunded_amount_cents, 0))::numeric)
+                  )) - ROUND(
+                    (GREATEST(0, i.total_amount_cents - COALESCE(i.refunded_amount_cents, 0)) - ROUND(
+                      (COALESCE(i.tax_total_cents, 0)::numeric * GREATEST(0, i.total_amount_cents - COALESCE(i.refunded_amount_cents, 0))::numeric)
                       / GREATEST(1, i.total_amount_cents)::numeric
-                    ) * COALESCE(i.commission_bps_snapshot, t.default_platform_commission_bps, 1500) / 10000.0
+                    )) * COALESCE(i.commission_bps_snapshot, t.default_platform_commission_bps, 1500) / 10000.0
                   )
                 )
                 ELSE 0
@@ -150,6 +151,8 @@ export async function getTechnicianEarningsSummary(
   const totalEarnedCents = Number(row.total_earned_cents || 0);
   const totalDisbursedCents = Number(row.total_disbursed_cents || 0);
 
+  const netBalanceCents = totalEarnedCents - totalDisbursedCents;
+
   return {
     providerId: row.provider_id,
     fullName: row.full_name,
@@ -160,7 +163,8 @@ export async function getTechnicianEarningsSummary(
     grossRevenueCents: Number(row.gross_revenue_cents || 0),
     totalEarnedCents,
     totalDisbursedCents,
-    unpaidBalanceCents: Math.max(0, totalEarnedCents - totalDisbursedCents),
+    unpaidBalanceCents: Math.max(0, netBalanceCents),
+    netBalanceCents,
     recentPayouts: payoutsRes.rows.map((p: any) => ({
       id: p.id,
       amountCents: Number(p.amount_cents),

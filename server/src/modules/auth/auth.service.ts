@@ -1,10 +1,25 @@
 import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
+import net from 'node:net';
 import jwt from 'jsonwebtoken';
 import { authenticator } from 'otplib';
 import { pool, tenantQuery, withTenantTransaction, getActiveTenantId } from '../../database/pool.js';
 import pg from 'pg';
 import { env } from '../../config/env.js';
+
+export function sanitizeIpAddress(raw?: string | null): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  let candidate = raw.trim();
+  if (!candidate) return null;
+  // Strip IPv6 brackets and optional port suffixes
+  if (candidate.startsWith('[')) {
+    const endIdx = candidate.indexOf(']');
+    if (endIdx !== -1) candidate = candidate.slice(1, endIdx);
+  } else if (/^\d{1,3}(\.\d{1,3}){3}:\d+$/.test(candidate)) {
+    candidate = candidate.split(':')[0];
+  }
+  return net.isIP(candidate) !== 0 ? candidate : null;
+}
 
 export type PasswordResetNotifier = (info: {
   tenantId: string;
@@ -67,6 +82,7 @@ export class AuthService {
         role: user.role,
         tenantId: user.tenantId,
         email: user.email,
+        jti: crypto.randomUUID(),
         tokenType: 'MFA_CHALLENGE',
       },
       env.JWT_ACCESS_SECRET,
@@ -93,7 +109,7 @@ export class AuthService {
     return payload;
   }
 
-  static verifyMfaChallengeToken(token: string): { sub: string; role: string; tenantId: string; email: string } {
+  static verifyMfaChallengeToken(token: string): { sub: string; role: string; tenantId: string; email: string; jti?: string; exp?: number } {
     const payload = jwt.verify(token, env.JWT_ACCESS_SECRET) as any;
     if (payload.tokenType !== 'MFA_CHALLENGE') {
       throw new Error('INVALID_MFA_CHALLENGE_TOKEN');
@@ -144,7 +160,18 @@ export class AuthService {
     return this.decryptSecret(encryptedPayload);
   }
 
+  private static getBackupCodeHmacKey(): Buffer {
+    return Buffer.from(
+      crypto.hkdfSync('sha256', this.getEncryptionKey(), Buffer.alloc(0), Buffer.from('serviceos:mfa-backup-hmac:v1'), 32)
+    );
+  }
+
   static hashBackupCode(code: string): string {
+    const key = this.getBackupCodeHmacKey();
+    return crypto.createHmac('sha256', key).update(code.trim().toUpperCase()).digest('hex');
+  }
+
+  private static hashBackupCodeLegacy(code: string): string {
     const key = this.getEncryptionKey();
     return crypto.createHmac('sha256', key).update(code.trim().toUpperCase()).digest('hex');
   }
@@ -162,21 +189,29 @@ export class AuthService {
     return { rawCodes, hashedCodes };
   }
 
-  static async createSessionWithMeta(userId: string, tenantId: string, ipAddress?: string, userAgent?: string): Promise<{
+  static async createSessionWithMeta(
+    userId: string,
+    tenantId: string,
+    ipAddress?: string,
+    userAgent?: string,
+    rememberMe: boolean = true
+  ): Promise<{
     refreshToken: string;
     sessionId: string;
     sessionCreatedAt: string;
+    rememberMe: boolean;
   }> {
     const rawRefreshToken = this.generateRefreshToken();
     const tokenHash = this.hashToken(rawRefreshToken);
     const expiresAt = new Date();
     expiresAt.setDate(expiresAt.getDate() + env.JWT_REFRESH_EXPIRY_DAYS);
+    const safeIp = sanitizeIpAddress(ipAddress);
 
     const res = await tenantQuery<{ id: string; created_at: string }>(
-      `INSERT INTO user_sessions (user_id, tenant_id, refresh_token_hash, ip_address, user_agent, expires_at)
-       VALUES ($1, $2, $3, $4, $5, $6)
+      `INSERT INTO user_sessions (user_id, tenant_id, refresh_token_hash, ip_address, user_agent, expires_at, remember_me)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
        RETURNING id, created_at`,
-      [userId, tenantId, tokenHash, ipAddress || null, userAgent || null, expiresAt],
+      [userId, tenantId, tokenHash, safeIp, userAgent || null, expiresAt, rememberMe],
       tenantId
     );
 
@@ -184,6 +219,7 @@ export class AuthService {
       refreshToken: rawRefreshToken,
       sessionId: res.rows[0].id,
       sessionCreatedAt: new Date(res.rows[0].created_at).toISOString(),
+      rememberMe,
     };
   }
 
@@ -198,6 +234,7 @@ export class AuthService {
     newRefreshToken: string;
     sessionId: string;
     sessionCreatedAt: string;
+    rememberMe: boolean;
     user: { id: string; role: string; tenantId: string; email: string; mfaEnabled: boolean };
   } | {
     locked: true;
@@ -216,9 +253,12 @@ export class AuthService {
       return null;
     }
 
+    const safeIp = sanitizeIpAddress(ipAddress);
+
     return withTenantTransaction(tenantId, async (client) => {
       const sessionRes = await client.query(
         `SELECT s.id, s.user_id, s.tenant_id, s.expires_at, s.revoked_at, s.locked_at, s.created_at,
+                COALESCE(s.remember_me, TRUE) AS remember_me,
                 u.email, u.role, u.is_active,
                 COALESCE(mfa.is_enabled, FALSE) AS mfa_enabled
          FROM user_sessions s
@@ -280,16 +320,17 @@ export class AuthService {
         mfaEnabled: Boolean(session.mfa_enabled),
       };
 
+      const rememberMe = session.remember_me !== false;
       const rawNewRefreshToken = this.generateRefreshToken();
       const newTokenHash = this.hashToken(rawNewRefreshToken);
       const expiresAt = new Date();
       expiresAt.setDate(expiresAt.getDate() + env.JWT_REFRESH_EXPIRY_DAYS);
 
       const newSessRes = await client.query<{ id: string; created_at: string }>(
-        `INSERT INTO user_sessions (user_id, tenant_id, refresh_token_hash, ip_address, user_agent, expires_at)
-         VALUES ($1, $2, $3, $4, $5, $6)
+        `INSERT INTO user_sessions (user_id, tenant_id, refresh_token_hash, ip_address, user_agent, expires_at, remember_me)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
          RETURNING id, created_at`,
-        [user.id, user.tenantId, newTokenHash, ipAddress || null, userAgent || null, expiresAt]
+        [user.id, user.tenantId, newTokenHash, safeIp, userAgent || null, expiresAt, rememberMe]
       );
 
       const newAccessToken = this.generateAccessToken({
@@ -302,6 +343,7 @@ export class AuthService {
         newRefreshToken: rawNewRefreshToken,
         sessionId: newSessRes.rows[0].id,
         sessionCreatedAt: new Date(newSessRes.rows[0].created_at).toISOString(),
+        rememberMe,
         user,
       };
     });
@@ -336,16 +378,55 @@ export class AuthService {
   }
 
   static async verifyTotpCode(userId: string, code: string, tenantId?: string): Promise<boolean> {
-    const res = await tenantQuery<{ totp_secret_encrypted: string }>(
-      'SELECT totp_secret_encrypted FROM user_mfa_credentials WHERE user_id = $1 AND is_enabled = TRUE',
+    const effectiveTenantId = tenantId ?? getActiveTenantId();
+    const res = await tenantQuery<{ totp_secret_encrypted: string; last_totp_step: string | number | null }>(
+      'SELECT totp_secret_encrypted, last_totp_step FROM user_mfa_credentials WHERE user_id = $1 AND is_enabled = TRUE',
       [userId],
-      tenantId
+      effectiveTenantId
     );
     if (res.rows.length === 0) return false;
 
     const rawOrEncrypted = res.rows[0].totp_secret_encrypted;
     const secret = this.decryptTotpSecret(rawOrEncrypted);
-    return authenticator.check(code, secret);
+    const delta = authenticator.checkDelta(code, secret);
+    if (delta === null) return false;
+
+    const matchedStep = Math.floor(Date.now() / 30000) + delta;
+    const prevStep = res.rows[0].last_totp_step !== null && res.rows[0].last_totp_step !== undefined
+      ? Number(res.rows[0].last_totp_step)
+      : null;
+    if (prevStep !== null && matchedStep <= prevStep) {
+      return false;
+    }
+
+    const upd = await tenantQuery(
+      `UPDATE user_mfa_credentials
+       SET last_totp_step = $1
+       WHERE user_id = $2 AND (last_totp_step IS NULL OR last_totp_step < $1)
+       RETURNING user_id`,
+      [matchedStep, userId],
+      effectiveTenantId
+    );
+    return upd.rows.length > 0;
+  }
+
+  static async consumeMfaChallengeJti(
+    jti: string | undefined,
+    userId: string,
+    tenantId: string,
+    expUnixSeconds?: number
+  ): Promise<boolean> {
+    if (!jti) return false;
+    const expiresAt = expUnixSeconds ? new Date(expUnixSeconds * 1000) : new Date(Date.now() + 5 * 60 * 1000);
+    const res = await tenantQuery<{ jti: string }>(
+      `INSERT INTO mfa_consumed_challenges (jti, tenant_id, user_id, expires_at)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (jti) DO NOTHING
+       RETURNING jti`,
+      [jti, tenantId, userId, expiresAt],
+      tenantId
+    );
+    return res.rows.length > 0;
   }
 
   static async setupMfa(userId: string, email: string, currentTotpCode?: string, tenantId?: string): Promise<{ secret: string; otpAuthUrl: string }> {
@@ -434,6 +515,8 @@ export class AuthService {
 
     const codeHash1 = this.hashBackupCode(rawClean);
     const codeHash2 = this.hashBackupCode(formatted);
+    const legacyHmac1 = this.hashBackupCodeLegacy(rawClean);
+    const legacyHmac2 = this.hashBackupCodeLegacy(formatted);
     const legacyHash = this.hashToken(rawClean);
 
     const runRecovery = async (client: pg.PoolClient): Promise<boolean> => {
@@ -452,6 +535,8 @@ export class AuthService {
 
       let matchIndex = storedHashes.indexOf(codeHash1);
       if (matchIndex === -1) matchIndex = storedHashes.indexOf(codeHash2);
+      if (matchIndex === -1) matchIndex = storedHashes.indexOf(legacyHmac1);
+      if (matchIndex === -1) matchIndex = storedHashes.indexOf(legacyHmac2);
       if (matchIndex === -1) matchIndex = storedHashes.indexOf(legacyHash);
 
       if (matchIndex === -1) {
@@ -497,7 +582,7 @@ export class AuthService {
     const rawToken = crypto.randomBytes(32).toString('hex');
     const tokenHash = this.hashToken(rawToken);
     const expiresAt = new Date(Date.now() + 15 * 60 * 1000);
-    const safeIp = ipAddress && /^[0-9a-f.:]+$/i.test(ipAddress) ? ipAddress : null;
+    const safeIp = sanitizeIpAddress(ipAddress);
 
     let notifLogId: string | null = null;
     await withTenantTransaction(tenantId, async (client) => {
@@ -529,43 +614,46 @@ export class AuthService {
 
     const resendKey = process.env.RESEND_API_KEY?.trim();
     if (notifLogId && resendKey && !resendKey.includes('your_resend') && env.NODE_ENV !== 'test') {
-      try {
-        const resetUrl = `${env.APP_BASE_URL.replace(/\/$/, '')}/reset-password?token=${encodeURIComponent(rawToken)}`;
-        const mailRes = await fetch('https://api.resend.com/emails', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${resendKey}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            from: env.SES_FROM_EMAIL || 'support@serviceproos.com',
-            to: [email],
-            subject: 'ServiceOS Password Reset Request',
-            html: `<p>Use the following link to reset your ServiceOS password (valid for 15 minutes):</p><p><a href="${resetUrl}">${resetUrl}</a></p>`,
-          }),
-          signal: AbortSignal.timeout(8000),
-        });
-        const mailData: any = await mailRes.json().catch(() => ({}));
-        if (mailRes.ok && mailData?.id) {
-          await tenantQuery(
-            `UPDATE notification_logs SET status = 'SENT', provider_response_id = $2 WHERE id = $1`,
-            [notifLogId, String(mailData.id)],
-            tenantId
-          );
-        } else {
+      const logId = notifLogId;
+      void (async () => {
+        try {
+          const resetUrl = `${env.APP_BASE_URL.replace(/\/$/, '')}/reset-password?token=${encodeURIComponent(rawToken)}`;
+          const mailRes = await fetch('https://api.resend.com/emails', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${resendKey}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              from: env.SES_FROM_EMAIL || 'support@serviceproos.com',
+              to: [email],
+              subject: 'ServiceOS Password Reset Request',
+              html: `<p>Use the following link to reset your ServiceOS password (valid for 15 minutes):</p><p><a href="${resetUrl}">${resetUrl}</a></p>`,
+            }),
+            signal: AbortSignal.timeout(8000),
+          });
+          const mailData: any = await mailRes.json().catch(() => ({}));
+          if (mailRes.ok && mailData?.id) {
+            await tenantQuery(
+              `UPDATE notification_logs SET status = 'SENT', provider_response_id = $2 WHERE id = $1`,
+              [logId, String(mailData.id)],
+              tenantId
+            );
+          } else {
+            await tenantQuery(
+              `UPDATE notification_logs SET status = 'FAILED', error_message = $2 WHERE id = $1`,
+              [logId, mailData?.message || `Email provider returned status ${mailRes.status}`],
+              tenantId
+            );
+          }
+        } catch (err: any) {
           await tenantQuery(
             `UPDATE notification_logs SET status = 'FAILED', error_message = $2 WHERE id = $1`,
-            [notifLogId, mailData?.message || `Email provider returned status ${mailRes.status}`],
+            [logId, err?.message || 'Email dispatch network error'],
             tenantId
-          );
+          ).catch(() => {});
         }
-      } catch (err: any) {
-        await tenantQuery(
-          `UPDATE notification_logs SET status = 'FAILED', error_message = $2 WHERE id = $1`,
-          [notifLogId, err?.message || 'Email dispatch network error'],
-          tenantId
-        ).catch(() => {});
-      }
+      })();
     }
   }
 
@@ -591,7 +679,7 @@ export class AuthService {
     }
 
     const newHash = await this.hashPassword(newPassword);
-    const safeIp = ipAddress && /^[0-9a-f.:]+$/i.test(ipAddress) ? ipAddress : null;
+    const safeIp = sanitizeIpAddress(ipAddress);
 
     return withTenantTransaction(resolvedTenantId, async (client) => {
       const tokRes = await client.query<{
@@ -696,7 +784,7 @@ export class AuthService {
       };
     }
 
-    const safeIp = opts.ipAddress && /^[0-9a-f.:]+$/i.test(opts.ipAddress) ? opts.ipAddress : null;
+    const safeIp = sanitizeIpAddress(opts.ipAddress);
     await withTenantTransaction(tenantId, async (client) => {
       await client.query(
         `UPDATE user_mfa_credentials

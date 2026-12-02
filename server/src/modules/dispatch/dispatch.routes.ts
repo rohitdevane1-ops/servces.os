@@ -70,7 +70,7 @@ export async function dispatchRoutes(fastify: FastifyInstance) {
         COUNT(r.id)::int as "reviewCount"
       FROM provider_locations pl
       JOIN provider_profiles p ON p.user_id = pl.provider_id AND p.tenant_id = pl.tenant_id
-      LEFT JOIN customer_reviews r ON r.provider_id = p.user_id AND r.is_public = TRUE
+      LEFT JOIN customer_reviews r ON r.provider_id = p.user_id AND r.is_public = TRUE AND r.moderation_flagged = FALSE
       WHERE pl.tenant_id = $3
         AND p.is_verified = TRUE
         AND p.is_active = TRUE
@@ -183,18 +183,23 @@ export async function dispatchRoutes(fastify: FastifyInstance) {
   const triggerBroadcastHandler = async (request: any, reply: any) => {
     const requestId = request.id || `req_${Date.now()}`;
     const tenantId = request.tenantId;
-    const body = request.body as { bookingId?: string; radiusMeters?: number; ttlSeconds?: number };
+    const parsed = z.object({
+      bookingId: z.string().uuid(),
+      radiusMeters: z.number().int().min(1000).max(200000).optional(),
+      ttlSeconds: z.number().int().min(15).max(3600).optional(),
+    }).safeParse(request.body);
 
-    if (!body?.bookingId || !z.string().uuid().safeParse(body.bookingId).success) {
+    if (!parsed.success) {
       return reply.status(400).send(
-        errorResponse('VALIDATION_ERROR', 'Valid bookingId UUID is required.', requestId)
+        errorResponse('VALIDATION_ERROR', parsed.error.issues[0]?.message || 'Valid bookingId UUID is required.', requestId)
       );
     }
 
+    const { bookingId, radiusMeters, ttlSeconds } = parsed.data;
     const result = await withTenantTransaction(tenantId, (client) =>
-      broadcastBookingToNearbyProviders(client, tenantId, body.bookingId!, {
-        radiusMeters: body.radiusMeters,
-        ttlSeconds: body.ttlSeconds,
+      broadcastBookingToNearbyProviders(client, tenantId, bookingId, {
+        radiusMeters,
+        ttlSeconds,
       })
     );
     return reply.status(200).send(successResponse(result, requestId));
@@ -511,7 +516,8 @@ export async function dispatchRoutes(fastify: FastifyInstance) {
          FROM provider_profiles p
          JOIN users u ON u.id = p.user_id AND u.tenant_id = p.tenant_id
          LEFT JOIN provider_locations pl ON pl.provider_id = p.user_id AND pl.tenant_id = p.tenant_id
-         WHERE p.user_id = $1 AND p.tenant_id = $2`,
+         WHERE p.user_id = $1 AND p.tenant_id = $2
+         FOR UPDATE OF p`,
         [newProviderId, tenantId]
       );
 
@@ -656,7 +662,7 @@ export async function dispatchRoutes(fastify: FastifyInstance) {
         bookingId,
         assignedProviderId: newProviderId,
         providerName: txOutcome.providerName,
-        safetyPin: txOutcome.safetyPin,
+        ...(request.user!.role === 'ADMIN' ? { safetyPin: txOutcome.safetyPin } : {}),
         message: 'Booking successfully reassigned to new technician.'
       }, requestId)
     );

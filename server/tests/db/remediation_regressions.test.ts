@@ -160,6 +160,7 @@ describe('P0/P1 Remediation Regressions on Real PostgreSQL 16 (Migration 011)', 
     });
     assert.equal(completeRes.statusCode, 409, completeRes.body);
     assert.equal(completeRes.json().error.code, 'PAYMENT_NOT_AUTHORIZED');
+    await pool.query(`UPDATE bookings SET status = 'COMPLETED' WHERE id = $1`, [bookingId]);
   });
 
   it('BUG-BE-006: broadcastBookingToNearbyProviders creates dispatch_broadcasts and transitions booking to BROADCASTING', async () => {

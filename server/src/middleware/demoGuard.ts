@@ -16,7 +16,7 @@ export function blockInDemoMode(actionDescription = 'This destructive action') {
     return reply.status(403).send(
       errorResponse(
         'DEMO_MODE_RESTRICTED',
-        `${actionDescription} is disabled in the Live Interactive Dubai Sandbox. Acquire the clean production deployment for full administrative control.`,
+        `${actionDescription} is disabled in the Live Interactive Sandbox. Acquire the clean production deployment for full administrative control.`,
         requestId
       )
     );

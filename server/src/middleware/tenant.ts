@@ -100,7 +100,8 @@ export async function tenantResolver(request: FastifyRequest, reply: FastifyRepl
     request.url.startsWith('/api/v1/installer') ||
     (method === 'GET' && pathOnly === '/api/v1/system/config') ||
     (method === 'GET' && pathOnly.startsWith('/api/v1/uploads/')) ||
-    (!hasExplicitTenantHeader && method === 'POST' && pathOnly === '/api/v1/auth/reset-password')
+    (!hasExplicitTenantHeader && method === 'POST' && pathOnly === '/api/v1/auth/reset-password') ||
+    pathOnly === '/api/v1/auth/oauth/apple/callback'
   ) {
     return;
   }
@@ -177,7 +178,7 @@ export async function tenantResolver(request: FastifyRequest, reply: FastifyRepl
       const domainRes = await pool.query(
         `SELECT ${TENANT_SELECT_COLS} FROM tenants
          WHERE (custom_domain = $1 OR slug = $2) AND is_active = TRUE
-         ORDER BY (custom_domain = $1) DESC
+         ORDER BY (custom_domain = $1) DESC NULLS LAST
          LIMIT 1`,
         [rawHost, rawHost.split('.')[0]]
       );

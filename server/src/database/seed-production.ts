@@ -3,6 +3,7 @@ import dotenv from 'dotenv';
 import path from 'node:path';
 import { AuthService } from '../modules/auth/auth.service.js';
 import { migrateUp } from './migrate.js';
+import { resolveSslConfig } from './pool.js';
 
 dotenv.config({ path: path.resolve(process.cwd(), '../.env') });
 dotenv.config();
@@ -46,7 +47,7 @@ export async function runProductionSeed(targetPool?: pg.Pool): Promise<{
   }
 
   const ownsPool = !targetPool;
-  const db = targetPool || new pg.Pool({ connectionString });
+  const db = targetPool || new pg.Pool({ connectionString, ssl: resolveSslConfig(connectionString) });
 
   try {
     if (ownsPool) {
@@ -65,13 +66,14 @@ export async function runProductionSeed(targetPool?: pg.Pool): Promise<{
       if (existing.rows.length > 0) {
         tenantId = existing.rows[0].id;
       } else {
+        const primaryColor = (process.env.PROD_PRIMARY_COLOR || '#087B59').trim();
         const tRes = await client.query<{ id: string }>(
           `INSERT INTO tenants (
             name, slug, primary_color, currency_code, currency_symbol, timezone,
             default_platform_commission_bps, default_tax_rate_bps, default_locale,
             country_code, tax_name, distance_unit, emergency_phone,
             default_map_lat, default_map_lng, is_active, installer_completed_at
-          ) VALUES ($1, $2, '#6366F1', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, TRUE, NOW())
+          ) VALUES ($1, $2, $15, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, TRUE, NOW())
           RETURNING id`,
           [
             tenantName,
@@ -88,6 +90,7 @@ export async function runProductionSeed(targetPool?: pg.Pool): Promise<{
             emergencyPhone,
             defaultMapLat,
             defaultMapLng,
+            primaryColor,
           ]
         );
         tenantId = tRes.rows[0].id;
@@ -105,6 +108,7 @@ export async function runProductionSeed(targetPool?: pg.Pool): Promise<{
         ['2030', 'Tax / VAT / GST Payable', 'LIABILITY'],
         ['4010', 'Platform Commission Revenue', 'REVENUE'],
         ['5010', 'Payment Processing Expense', 'EXPENSE'],
+        ['5020', 'Promotional Bonus & Incentive Expense', 'EXPENSE'],
       ];
       for (const [no, name, type] of coa) {
         await client.query(

@@ -222,6 +222,11 @@ export async function crmRoutes(fastify: FastifyInstance) {
     const requestId = request.id || `req_${Date.now()}`;
     const tenantId = request.tenantId;
     const { id: customerId } = request.params as { id: string };
+    if (!z.string().uuid().safeParse(customerId).success) {
+      return reply.status(400).send(
+        errorResponse('VALIDATION_ERROR', 'Invalid customer ID format.', requestId)
+      );
+    }
 
     const profileRes = await tenantQuery(
       `SELECT 
@@ -380,6 +385,11 @@ export async function crmRoutes(fastify: FastifyInstance) {
     const requestId = request.id || `req_${Date.now()}`;
     const tenantId = request.tenantId;
     const { id: customerId } = request.params as { id: string };
+    if (!z.string().uuid().safeParse(customerId).success) {
+      return reply.status(400).send(
+        errorResponse('VALIDATION_ERROR', 'Invalid customer ID format.', requestId)
+      );
+    }
     if (!z.string().uuid().safeParse(customerId).success) {
       return reply.status(400).send(errorResponse('VALIDATION_ERROR', 'Invalid customer ID.', requestId));
     }
@@ -541,7 +551,7 @@ export async function crmRoutes(fastify: FastifyInstance) {
       JOIN users u ON u.id = p.user_id
       LEFT JOIN provider_locations pl ON pl.provider_id = p.user_id
       LEFT JOIN bookings b ON b.assigned_provider_id = p.user_id AND b.status = 'COMPLETED'
-      LEFT JOIN customer_reviews r ON r.provider_id = p.user_id AND r.is_public = TRUE
+      LEFT JOIN customer_reviews r ON r.provider_id = p.user_id AND r.is_public = TRUE AND r.moderation_flagged = FALSE
       WHERE p.tenant_id = $1
     `;
 
@@ -549,8 +559,8 @@ export async function crmRoutes(fastify: FastifyInstance) {
 
     if (status) {
       params.push(status);
-      countQuery += ` AND pl.duty_status = $${params.length}`;
-      dataQuery += ` AND pl.duty_status = $${params.length}`;
+      countQuery += ` AND COALESCE(pl.duty_status, 'OFFLINE') = $${params.length}`;
+      dataQuery += ` AND COALESCE(pl.duty_status, 'OFFLINE') = $${params.length}`;
     }
     if (tradeCategory) {
       params.push(tradeCategory);
@@ -658,6 +668,11 @@ export async function crmRoutes(fastify: FastifyInstance) {
     const requestId = request.id || `req_${Date.now()}`;
     const tenantId = request.tenantId;
     const { id: techId } = request.params as { id: string };
+    if (!z.string().uuid().safeParse(techId).success) {
+      return reply.status(400).send(
+        errorResponse('VALIDATION_ERROR', 'Invalid technician ID format.', requestId)
+      );
+    }
 
     const profileRes = await tenantQuery(
       `SELECT 
@@ -845,7 +860,7 @@ export async function crmRoutes(fastify: FastifyInstance) {
 
   // 4c. Update Technician (Admin/Staff)
   fastify.put('/technicians/:id', {
-    preHandler: [requirePermission('crm:technicians:manage')],
+    preHandler: [requirePermission('crm:technicians:manage'), blockInDemoMode('Updating technician profile')],
     schema: {
       tags: ['CRM & Technicians'],
       summary: 'Update an existing tenant technician profile',
@@ -1000,6 +1015,11 @@ export async function crmRoutes(fastify: FastifyInstance) {
     const requestId = request.id || `req_${Date.now()}`;
     const tenantId = request.tenantId;
     const { id: techId } = request.params as { id: string };
+    if (!z.string().uuid().safeParse(techId).success) {
+      return reply.status(400).send(
+        errorResponse('VALIDATION_ERROR', 'Invalid technician ID format.', requestId)
+      );
+    }
 
     const parsed = verifyTechnicianSchema.safeParse(request.body);
     if (!parsed.success) {
@@ -1369,6 +1389,11 @@ export async function crmRoutes(fastify: FastifyInstance) {
     const tenantId = request.tenantId;
     const { id: techId } = request.params as { id: string };
     if (!z.string().uuid().safeParse(techId).success) {
+      return reply.status(400).send(
+        errorResponse('VALIDATION_ERROR', 'Invalid technician ID format.', requestId)
+      );
+    }
+    if (!z.string().uuid().safeParse(techId).success) {
       return reply.status(400).send(errorResponse('VALIDATION_ERROR', 'Valid technician UUID is required.', requestId));
     }
 
@@ -1427,7 +1452,7 @@ export async function crmRoutes(fastify: FastifyInstance) {
 
   // 9. Staff / Operations Team Directory & Management
   fastify.get('/staff', {
-    preHandler: [requirePermission('crm:technicians:manage')],
+    preHandler: [requirePermission('crm:staff:manage')],
     schema: {
       tags: ['CRM & Team'],
       summary: 'List tenant operations staff members',
@@ -1436,6 +1461,11 @@ export async function crmRoutes(fastify: FastifyInstance) {
   }, async (request, reply) => {
     const requestId = request.id || `req_${Date.now()}`;
     const tenantId = request.tenantId;
+    const { page, limit } = z.object({
+      page: z.coerce.number().int().min(1).default(1),
+      limit: z.coerce.number().int().min(1).max(200).default(50),
+    }).parse(request.query || {});
+    const offset = (page - 1) * limit;
     const res = await tenantQuery(
       `SELECT u.id, u.email, u.phone AS "phoneNumber", u.is_active AS "isActive", u.created_at AS "createdAt",
               sp.full_name AS "fullName", sp.department, sp.assigned_territory AS "assignedTerritory",
@@ -1443,8 +1473,9 @@ export async function crmRoutes(fastify: FastifyInstance) {
        FROM staff_profiles sp
        JOIN users u ON u.id = sp.user_id AND u.tenant_id = sp.tenant_id
        WHERE sp.tenant_id = $1
-       ORDER BY sp.created_at DESC`,
-      [tenantId],
+       ORDER BY sp.created_at DESC
+       LIMIT $2 OFFSET $3`,
+      [tenantId, limit, offset],
       tenantId
     );
     return reply.status(200).send(
@@ -1460,7 +1491,7 @@ export async function crmRoutes(fastify: FastifyInstance) {
   });
 
   fastify.post('/staff', {
-    preHandler: [requirePermission('system:settings:update'), blockInDemoMode('Creating staff member')],
+    preHandler: [requirePermission('crm:staff:manage'), blockInDemoMode('Creating staff member')],
     schema: {
       tags: ['CRM & Team'],
       summary: 'Create a tenant operations staff member account',
@@ -1529,7 +1560,7 @@ export async function crmRoutes(fastify: FastifyInstance) {
   });
 
   fastify.put('/staff/:id', {
-    preHandler: [requirePermission('system:settings:update'), blockInDemoMode('Updating staff member')],
+    preHandler: [requirePermission('crm:staff:manage'), blockInDemoMode('Updating staff member')],
     schema: {
       tags: ['CRM & Team'],
       summary: 'Update a tenant operations staff member profile or active status',
@@ -1685,7 +1716,7 @@ export async function crmRoutes(fastify: FastifyInstance) {
     const role = request.user!.role;
     const userId = request.user!.id;
 
-    if (role !== 'TECHNICIAN' && role !== 'ADMIN') {
+    if (role !== 'TECHNICIAN') {
       return reply.status(403).send(errorResponse('FORBIDDEN', 'Only technicians can submit onboarding documents.', requestId));
     }
 
@@ -1726,17 +1757,6 @@ export async function crmRoutes(fastify: FastifyInstance) {
         [tenantId, userId, d.licenseNumber, d.nationalIdNumber || null, d.vehicleMakeModel, d.vehicleLicensePlate, d.tradeCategory, JSON.stringify(normalizedDocs)]
       );
 
-      await client.query(
-        `UPDATE provider_profiles
-         SET license_number = $1,
-             vehicle_make_model = $2,
-             vehicle_license_plate = $3,
-             trade_category = $4,
-             updated_at = NOW()
-         WHERE user_id = $5 AND tenant_id = $6`,
-        [d.licenseNumber, d.vehicleMakeModel, d.vehicleLicensePlate, d.tradeCategory, userId, tenantId]
-      );
-
       return ins.rows[0];
     });
 
@@ -1775,6 +1795,10 @@ export async function crmRoutes(fastify: FastifyInstance) {
       const upd = await client.query<{
         id: string;
         user_id: string;
+        license_number: string;
+        vehicle_make_model: string;
+        vehicle_license_plate: string;
+        trade_category: string;
         status: string;
         reviewer_notes: string | null;
         reviewed_at: Date;
@@ -1786,7 +1810,7 @@ export async function crmRoutes(fastify: FastifyInstance) {
              reviewed_at = NOW(),
              updated_at = NOW()
          WHERE id = $4 AND tenant_id = $5
-         RETURNING id, user_id, status, reviewer_notes, reviewed_at`,
+         RETURNING id, user_id, license_number, vehicle_make_model, vehicle_license_plate, trade_category, status, reviewer_notes, reviewed_at`,
         [parsed.data.status, parsed.data.reviewerNotes || null, request.user!.id, subId, tenantId]
       );
       if (upd.rows.length === 0) return null;
@@ -1795,9 +1819,15 @@ export async function crmRoutes(fastify: FastifyInstance) {
       if (parsed.data.status === 'APPROVED') {
         await client.query(
           `UPDATE provider_profiles
-           SET is_verified = TRUE, verified_at = COALESCE(verified_at, NOW()), updated_at = NOW()
+           SET license_number = $3,
+               vehicle_make_model = $4,
+               vehicle_license_plate = $5,
+               trade_category = $6,
+               is_verified = TRUE,
+               verified_at = COALESCE(verified_at, NOW()),
+               updated_at = NOW()
            WHERE user_id = $1 AND tenant_id = $2`,
-          [row.user_id, tenantId]
+          [row.user_id, tenantId, row.license_number, row.vehicle_make_model, row.vehicle_license_plate, row.trade_category]
         );
       }
 

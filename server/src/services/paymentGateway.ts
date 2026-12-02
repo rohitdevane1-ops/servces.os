@@ -68,10 +68,7 @@ export async function resolveTenantIntegrationSecrets(
     const row = res.rows[0];
     if (!row) return result;
 
-    result.twilioEnabled = Boolean(
-      row.twilio_enabled ||
-      (result.twilioAccountSid && result.twilioAuthToken && result.twilioFromNumber)
-    );
+    result.twilioEnabled = Boolean(row.twilio_enabled);
     result.awsSesEnabled = Boolean(row.aws_ses_enabled);
     result.fcmPushEnabled = Boolean(row.fcm_push_enabled);
 
@@ -290,6 +287,27 @@ class StripeGatewayAdapter implements PaymentGatewayAdapter {
   }
 }
 
+async function safeJsonParse(res: Response, provider: string): Promise<any> {
+  if (typeof (res as any).text !== 'function') {
+    return typeof (res as any).json === 'function' ? await (res as any).json() : {};
+  }
+  const text = await res.text();
+  if (!text) return {};
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error(`${provider} returned non-JSON response (HTTP ${res.status}): ${text.slice(0, 120)}`);
+  }
+}
+
+function parseNumericGatewayId(raw: string | undefined, name: string): number {
+  const num = Number(raw);
+  if (!raw || !Number.isInteger(num) || num <= 0) {
+    throw new Error(`Invalid numeric ${name} gateway identifier.`);
+  }
+  return num;
+}
+
 class PayTabsGatewayAdapter implements PaymentGatewayAdapter {
   readonly name: SupportedPaymentGateway = 'paytabs';
   constructor(
@@ -332,7 +350,7 @@ class PayTabsGatewayAdapter implements PaymentGatewayAdapter {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        profile_id: Number(this.profileId),
+        profile_id: parseNumericGatewayId(this.profileId, 'PayTabs profile_id'),
         tran_type: 'auth',
         tran_class: 'ecom',
         cart_id: req.metadata.bookingRef || req.idempotencyKey,
@@ -343,7 +361,7 @@ class PayTabsGatewayAdapter implements PaymentGatewayAdapter {
       }),
       signal: AbortSignal.timeout(10000),
     });
-    const data: any = await res.json();
+    const data: any = await safeJsonParse(res, 'PayTabs');
     const authResponseStatus = data?.payment_result?.response_status;
     if (
       !res.ok ||
@@ -375,12 +393,12 @@ class PayTabsGatewayAdapter implements PaymentGatewayAdapter {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        profile_id: Number(this.profileId),
+        profile_id: parseNumericGatewayId(this.profileId, 'PayTabs profile_id'),
         tran_ref: providerReferenceId,
       }),
       signal: AbortSignal.timeout(10000),
     });
-    const data: any = await res.json();
+    const data: any = await safeJsonParse(res, 'PayTabs');
     if (!res.ok) {
       throw new Error(`PayTabs query failed with HTTP ${res.status}`);
     }
@@ -408,20 +426,27 @@ class PayTabsGatewayAdapter implements PaymentGatewayAdapter {
 
   async cancelPreAuth(providerReferenceId: string): Promise<void> {
     if (!this.isConfigured()) return;
-    await fetch(`${this.endpointBase}/payment/request`, {
+    const res = await fetch(`${this.endpointBase}/payment/request`, {
       method: 'POST',
       headers: {
         Authorization: this.serverKey!,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        profile_id: Number(this.profileId),
+        profile_id: parseNumericGatewayId(this.profileId, 'PayTabs profile_id'),
         tran_type: 'void',
         tran_class: 'ecom',
         tran_ref: providerReferenceId,
       }),
       signal: AbortSignal.timeout(10000),
     });
+    const data: any = await safeJsonParse(res, 'PayTabs');
+    const voidStatus = data?.payment_result?.response_status;
+    if (!res.ok || voidStatus !== 'A') {
+      throw new Error(
+        `PayTabs void/cancel failed: ${data?.payment_result?.response_message || data?.message || voidStatus || res.status}`
+      );
+    }
   }
 
   async capture(providerReferenceId: string, amountCents?: number): Promise<CaptureResult> {
@@ -433,7 +458,7 @@ class PayTabsGatewayAdapter implements PaymentGatewayAdapter {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        profile_id: Number(this.profileId),
+        profile_id: parseNumericGatewayId(this.profileId, 'PayTabs profile_id'),
         tran_type: 'capture',
         tran_class: 'ecom',
         tran_ref: providerReferenceId,
@@ -441,17 +466,18 @@ class PayTabsGatewayAdapter implements PaymentGatewayAdapter {
       }),
       signal: AbortSignal.timeout(10000),
     });
-    const data: any = await res.json();
+    const data: any = await safeJsonParse(res, 'PayTabs');
     const captureStatus = data?.payment_result?.response_status;
     if (!res.ok || captureStatus !== 'A') {
       throw new Error(
         `PayTabs capture failed: ${data?.payment_result?.response_message || data?.message || captureStatus || res.status}`
       );
     }
+    const parsedCartCents = data?.cart_amount !== undefined ? Math.round(Number(data.cart_amount) * 100) : 0;
     return {
       gateway: 'paytabs',
       providerReferenceId: String(data.tran_ref || providerReferenceId),
-      capturedAmountCents: amountCents ?? 0,
+      capturedAmountCents: amountCents ?? (Number.isFinite(parsedCartCents) ? parsedCartCents : 0),
       status: 'succeeded',
     };
   }
@@ -465,7 +491,7 @@ class PayTabsGatewayAdapter implements PaymentGatewayAdapter {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        profile_id: Number(this.profileId),
+        profile_id: parseNumericGatewayId(this.profileId, 'PayTabs profile_id'),
         tran_type: 'refund',
         tran_class: 'ecom',
         tran_ref: req.providerReferenceId,
@@ -475,7 +501,7 @@ class PayTabsGatewayAdapter implements PaymentGatewayAdapter {
       }),
       signal: AbortSignal.timeout(10000),
     });
-    const data: any = await res.json();
+    const data: any = await safeJsonParse(res, 'PayTabs');
     const refundStatus = data?.payment_result?.response_status;
     if (!res.ok || refundStatus !== 'A') {
       throw new Error(
@@ -519,11 +545,11 @@ class TelrGatewayAdapter implements PaymentGatewayAdapter {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         method: 'create',
-        store: Number(this.storeId),
+        store: parseNumericGatewayId(this.storeId, 'Telr store'),
         authkey: this.authKey,
         order: {
           cartid: req.metadata.bookingRef || req.idempotencyKey,
-          test: env.NODE_ENV !== 'production' ? '1' : '0',
+          test: env.NODE_ENV !== 'production' || env.APP_DEMO_MODE === 'true' ? '1' : '0',
           amount: (req.amountCents / 100).toFixed(2),
           currency: req.currency.toUpperCase(),
           description: `ServiceOS Booking ${req.metadata.bookingRef || ''}`.trim(),
@@ -536,7 +562,7 @@ class TelrGatewayAdapter implements PaymentGatewayAdapter {
       }),
       signal: AbortSignal.timeout(10000),
     });
-    const data: any = await res.json();
+    const data: any = await safeJsonParse(res, 'Telr');
     if (!res.ok || !data?.order?.ref) {
       throw new Error(`Telr order creation failed: ${data?.error?.message || res.status}`);
     }
@@ -558,13 +584,13 @@ class TelrGatewayAdapter implements PaymentGatewayAdapter {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         method: 'check',
-        store: Number(this.storeId),
+        store: parseNumericGatewayId(this.storeId, 'Telr store'),
         authkey: this.authKey,
         order: { ref: providerReferenceId },
       }),
       signal: AbortSignal.timeout(10000),
     });
-    const data: any = await res.json();
+    const data: any = await safeJsonParse(res, 'Telr');
     if (!res.ok) {
       throw new Error(`Telr order check failed with HTTP ${res.status}`);
     }

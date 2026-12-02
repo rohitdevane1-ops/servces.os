@@ -69,6 +69,8 @@ jobs:
       - name: Run Database Migrations & Verification
         env:
           NODE_ENV: test
+          DB_SSL: 'false'
+          TRUST_PROXY: '1'
           DATABASE_URL: postgresql://servicepro_admin:test_password_12345@localhost:5432/servicepro_test
         run: |
           cd server
@@ -78,6 +80,8 @@ jobs:
       - name: Run Backend Unit & Integration Tests (Real PostGIS)
         env:
           NODE_ENV: test
+          DB_SSL: 'false'
+          TRUST_PROXY: '1'
           DATABASE_URL: postgresql://servicepro_admin:test_password_12345@localhost:5432/servicepro_test
           TEST_DATABASE_URL: postgresql://servicepro_admin:test_password_12345@localhost:5432/servicepro_test
           REDIS_URL: redis://localhost:6379

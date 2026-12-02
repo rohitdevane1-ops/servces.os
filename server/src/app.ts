@@ -18,6 +18,7 @@ import { financeRoutes } from './modules/finances/finances.routes.js';
 import { supportRoutes } from './modules/support/support.routes.js';
 import { systemRoutes } from './modules/system/system.routes.js';
 import { uploadsRoutes } from './modules/uploads/uploads.routes.js';
+import { mobileRoutes } from './modules/mobile/mobile.routes.js';
 
 export async function buildApp(): Promise<FastifyInstance> {
   const app = Fastify({
@@ -34,6 +35,20 @@ export async function buildApp(): Promise<FastifyInstance> {
   // Security & Core Plugins
   await app.register(securityPlugin);
   await app.register(swaggerPlugin);
+
+  // Support Apple Sign-In form_post callbacks (application/x-www-form-urlencoded) without external deps
+  app.addContentTypeParser('application/x-www-form-urlencoded', { parseAs: 'string' }, (_req, body, done) => {
+    try {
+      const params = new URLSearchParams(typeof body === 'string' ? body : '');
+      const parsed: Record<string, string> = {};
+      for (const [k, v] of params.entries()) {
+        parsed[k] = v;
+      }
+      done(null, parsed);
+    } catch (err: any) {
+      done(err, undefined);
+    }
+  });
 
   // Per-request AsyncLocalStorage tenant scope + Global Tenant Resolution Hook
   app.addHook('onRequest', (_request, _reply, done) => {
@@ -77,6 +92,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   await app.register(crmRoutes, { prefix: '/api/v1/crm' });
   await app.register(financeRoutes, { prefix: '/api/v1/finances' });
   await app.register(supportRoutes, { prefix: '/api/v1/support' });
+  await app.register(mobileRoutes, { prefix: '/api/v1/mobile' });
 
   return app;
 }

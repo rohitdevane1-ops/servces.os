@@ -20,7 +20,7 @@ describe('Fastify Route Injection & End-to-End Contract Integration Suite (TEST-
       if (q.includes('SELECT 1')) {
         return { rows: [{ '?column?': 1 }], rowCount: 1 };
       }
-      if (q.includes('SELECT is_active FROM users')) {
+      if (q.includes('FROM users') && q.includes('is_active')) {
         return { rows: [{ is_active: true }], rowCount: 1 };
       }
       if (q.includes('FROM tenants')) {

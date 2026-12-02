@@ -22,6 +22,8 @@ function generatePassword(length = 32) {
 
 console.log('--- ServicePro OS Production Secrets ---');
 console.log('POSTGRES_PASSWORD=' + generatePassword(24));
+console.log('POSTGRES_APP_PASSWORD=' + generatePassword(24));
+console.log('REDIS_PASSWORD=' + generatePassword(24));
 console.log('JWT_SECRET=' + generateSecret(32));
 console.log('JWT_REFRESH_SECRET=' + generateSecret(32));
 console.log('BOOTSTRAP_TOKEN=' + generateSecret(24));

@@ -33,13 +33,13 @@ export async function verifyCaptcha(request: FastifyRequest, reply: FastifyReply
     }
   }
 
-  // If enforcement is disabled and no token supplied, allow pass-through
-  if (!isEnforced && !captchaToken) {
+  // If enforcement is disabled, do not run live remote CAPTCHA checks that could stall login
+  if (!isEnforced) {
     return;
   }
 
   // If enforced and no token supplied, fail closed
-  if (isEnforced && !captchaToken) {
+  if (!captchaToken) {
     return reply.status(400).send(
       errorResponse(
         'CAPTCHA_REQUIRED',

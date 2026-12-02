@@ -15,7 +15,10 @@ export function getStripe(secretKey?: string): Stripe {
   if (testStripeOverride) {
     return testStripeOverride;
   }
-  const key = secretKey ?? env.STRIPE_SECRET_KEY ?? '';
+  const key = (secretKey ?? env.STRIPE_SECRET_KEY ?? '').trim();
+  if (!key) {
+    throw new Error('STRIPE_SECRET_KEY is not configured.');
+  }
   const existing = cachedStripeClients.get(key);
   if (existing) {
     cachedStripeClients.delete(key);
@@ -56,6 +59,10 @@ export function isDefinitiveStripeError(err: any): boolean {
     type === 'StripeConnectionError' ||
     type === 'StripeAPIError' ||
     type === 'StripeRateLimitError' ||
+    type === 'StripePermissionError' ||
+    type === 'StripeAuthenticationError' ||
+    status === 401 ||
+    status === 403 ||
     status === 429 ||
     status >= 500
   ) {
@@ -64,10 +71,8 @@ export function isDefinitiveStripeError(err: any): boolean {
   if (
     type === 'StripeCardError' ||
     type === 'StripeInvalidRequestError' ||
-    type === 'StripePermissionError' ||
     status === 400 ||
     status === 402 ||
-    status === 403 ||
     status === 404
   ) {
     return true;

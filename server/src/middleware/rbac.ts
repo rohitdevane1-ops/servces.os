@@ -39,9 +39,9 @@ export async function authenticate(request: FastifyRequest, reply: FastifyReply)
   }
 
   try {
-    // Verify account still exists and has not been deactivated/suspended in DB (fail-closed)
-    const activeCheck = await tenantQuery<{ is_active: boolean }>(
-      'SELECT is_active FROM users WHERE id = $1 AND tenant_id = $2',
+    // Verify account still exists, sync latest DB role/email, and verify session state (fail-closed)
+    const activeCheck = await tenantQuery<{ is_active: boolean; role?: string; email?: string }>(
+      'SELECT is_active, role, email FROM users WHERE id = $1 AND tenant_id = $2',
       [request.user.id, request.user.tenantId],
       request.user.tenantId
     );
@@ -53,6 +53,35 @@ export async function authenticate(request: FastifyRequest, reply: FastifyReply)
     if (!activeCheck.rows[0].is_active) {
       return reply.status(403).send(
         errorResponse('ACCOUNT_DEACTIVATED', 'This user account is inactive or has been suspended.', requestId)
+      );
+    }
+    if (activeCheck.rows[0].role) {
+      request.user.role = activeCheck.rows[0].role as any;
+    }
+    if (activeCheck.rows[0].email) {
+      request.user.email = activeCheck.rows[0].email;
+    }
+
+    if (payload.sid) {
+      const sessCheck = await tenantQuery<{ revoked_at: Date | null; locked_at: Date | null; expires_at: Date }>(
+        'SELECT revoked_at, locked_at, expires_at FROM user_sessions WHERE id = $1 AND user_id = $2 AND tenant_id = $3',
+        [payload.sid, request.user.id, request.user.tenantId],
+        request.user.tenantId
+      );
+      const sess = sessCheck.rows[0];
+      if (!sess || sess.revoked_at || new Date(sess.expires_at) <= new Date()) {
+        return reply.status(401).send(
+          errorResponse('SESSION_REVOKED', 'Session has been revoked or expired. Please log in again.', requestId)
+        );
+      }
+      if (sess.locked_at) {
+        return reply.status(423).send(
+          errorResponse('SESSION_LOCKED', 'Session is locked. Re-authenticate with your password to resume.', requestId)
+        );
+      }
+    } else if (process.env.NODE_ENV === 'production') {
+      return reply.status(401).send(
+        errorResponse('SESSION_REQUIRED', 'Session-bound access token is required.', requestId)
       );
     }
   } catch (err: any) {
@@ -100,6 +129,25 @@ export function requirePermission(permissionId: string) {
         errorResponse(
           'FORBIDDEN',
           `Your role (${userRole}) lacks the required '${permissionId}' permission.`,
+          requestId
+        )
+      );
+    }
+  };
+}
+
+export function requireRole(...allowedRoles: Array<'ADMIN' | 'STAFF' | 'TECHNICIAN' | 'CUSTOMER'>) {
+  return async (request: FastifyRequest, reply: FastifyReply) => {
+    await authenticate(request, reply);
+    if (reply.sent) return;
+
+    const requestId = request.id || `req_${Date.now()}`;
+    const userRole = request.user?.role as 'ADMIN' | 'STAFF' | 'TECHNICIAN' | 'CUSTOMER' | undefined;
+    if (!userRole || !allowedRoles.includes(userRole)) {
+      return reply.status(403).send(
+        errorResponse(
+          'FORBIDDEN',
+          `Access restricted to [${allowedRoles.join(', ')}] accounts.`,
           requestId
         )
       );

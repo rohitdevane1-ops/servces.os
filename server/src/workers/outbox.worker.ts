@@ -130,6 +130,13 @@ export class OutboxWorker {
         });
     }, hbIntervalMs);
 
+    let parsedPayload: any = {};
+    try {
+      parsedPayload = typeof job.payload === 'string' ? JSON.parse(job.payload) : (job.payload || {});
+    } catch {
+      parsedPayload = {};
+    }
+
     try {
       const payload = typeof job.payload === 'string' ? JSON.parse(job.payload) : job.payload;
 
@@ -140,10 +147,12 @@ export class OutboxWorker {
       const secrets = await resolveTenantIntegrationSecrets(job.tenant_id, this.pool);
       let pi: { id: string; status: string; redirectUrl?: string | null };
       const useExternalNonStripe = env.PAYMENT_GATEWAY === 'paytabs' || env.PAYMENT_GATEWAY === 'telr';
+      const { gateway: activeGateway } = useExternalNonStripe
+        ? await getTenantPaymentGateway(job.tenant_id, env.PAYMENT_GATEWAY, this.pool)
+        : { gateway: null as any };
 
       if (useExternalNonStripe) {
-        const { gateway } = await getTenantPaymentGateway(job.tenant_id, env.PAYMENT_GATEWAY, this.pool);
-        const preAuth = await gateway.createPreAuth({
+        const preAuth = await activeGateway.createPreAuth({
           amountCents: Number(payload.amountCents),
           currency: (payload.currency || env.DEFAULT_CURRENCY_CODE || 'aed').toUpperCase(),
           idempotencyKey: job.idempotency_key,
@@ -266,12 +275,14 @@ export class OutboxWorker {
       }
       if (txOutcome === 'CANCELLED') {
         try {
-          if (!useExternalNonStripe) {
+          if (useExternalNonStripe && activeGateway) {
+            await activeGateway.cancelPreAuth(pi.id);
+          } else if (!useExternalNonStripe) {
             const stripe = getStripe(secrets.stripeSecretKey ?? env.STRIPE_SECRET_KEY);
             await stripe.paymentIntents.cancel(pi.id);
           }
         } catch {
-          // Best-effort cancellation of PI for already-cancelled booking
+          // Best-effort cancellation of hold for already-cancelled booking
         }
         return { processed: true, jobId: job.id, status: 'CANCELLED' };
       }
@@ -281,7 +292,7 @@ export class OutboxWorker {
         return { processed: true, jobId: job.id, status: 'LEASE_LOST' };
       }
 
-      const payload = typeof job.payload === 'string' ? JSON.parse(job.payload) : job.payload;
+      const payload = parsedPayload;
       const errMsg = String(err?.message || 'Unknown Stripe outbox error');
 
       if (isDefinitiveStripeError(err)) {
@@ -294,30 +305,36 @@ export class OutboxWorker {
                    last_error = $3,
                    lease_expires_at = NULL,
                    updated_at = NOW()
-               WHERE id = $1 AND locked_by = $2 AND status = 'PROCESSING'
+               WHERE id = $1 AND locked_by = $2 AND status = 'PROCESSING' AND tenant_id = $4
                RETURNING id`,
-              [job.id, this.workerId, errMsg]
+              [job.id, this.workerId, errMsg, job.tenant_id]
             );
 
             if (failRes.rowCount === 1) {
-              await client.query(
-                `UPDATE payment_transactions
-                 SET status = 'FAILED', error_message = $1, updated_at = NOW()
-                 WHERE id = $2 AND status = 'PENDING'`,
-                [errMsg, payload.transactionId]
-              );
-              await client.query(
-                `UPDATE invoices
-                 SET status = 'VOID', updated_at = NOW()
-                 WHERE id = $1 AND status = 'DRAFT'`,
-                [payload.invoiceId]
-              );
-              await client.query(
-                `UPDATE bookings
-                 SET status = 'CANCELLED', cancellation_reason = $1, updated_at = NOW()
-                 WHERE id = $2 AND status = 'REQUESTED'`,
-                [`Payment authorization declined: ${errMsg}`, payload.bookingId]
-              );
+              if (payload.transactionId) {
+                await client.query(
+                  `UPDATE payment_transactions
+                   SET status = 'FAILED', error_message = $1, updated_at = NOW()
+                   WHERE id = $2 AND tenant_id = $3 AND status = 'PENDING'`,
+                  [errMsg, payload.transactionId, job.tenant_id]
+                );
+              }
+              if (payload.invoiceId) {
+                await client.query(
+                  `UPDATE invoices
+                   SET status = 'VOID', updated_at = NOW()
+                   WHERE id = $1 AND tenant_id = $2 AND status = 'DRAFT'`,
+                  [payload.invoiceId, job.tenant_id]
+                );
+              }
+              if (payload.bookingId) {
+                await client.query(
+                  `UPDATE bookings
+                   SET status = 'CANCELLED', cancellation_reason = $1, updated_at = NOW()
+                   WHERE id = $2 AND tenant_id = $3 AND status = 'REQUESTED'`,
+                  [`Payment authorization declined: ${errMsg}`, payload.bookingId, job.tenant_id]
+                );
+              }
             }
           },
           this.pool

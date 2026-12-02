@@ -32,8 +32,8 @@ function validateMigrations() {
 
   const errors = [];
 
-  if (upFiles.length < 15) {
-    errors.push(`Expected at least 15 up-migration files, found ${upFiles.length}`);
+  if (upFiles.length < 18) {
+    errors.push(`Expected at least 18 up-migration files, found ${upFiles.length}`);
   }
 
   if (upFiles.length !== downFiles.length) {
@@ -81,7 +81,7 @@ function validateMigrations() {
     }
   }
 
-  if (rlsEnabledCount < 10 || rlsPolicyCount < 10) {
+  if (rlsEnabledCount < 25 || rlsPolicyCount < 25) {
     errors.push(`Insufficient Row-Level Security coverage across migrations (ENABLE RLS=${rlsEnabledCount}, CREATE POLICY=${rlsPolicyCount})`);
   }
 

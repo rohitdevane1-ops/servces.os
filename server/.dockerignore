@@ -7,3 +7,7 @@ dist
 *.log
 tests
 coverage
+uploads/
+*.md
+*.tsbuildinfo
+test-results/

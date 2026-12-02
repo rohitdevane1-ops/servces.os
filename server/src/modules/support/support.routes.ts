@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { tenantQuery, withTenantTransaction } from '../../database/pool.js';
@@ -7,6 +8,8 @@ import { AuthService } from '../auth/auth.service.js';
 import { blockInDemoMode } from '../../middleware/demoGuard.js';
 import { env } from '../../config/env.js';
 import { resolveTenantIntegrationSecrets } from '../../services/paymentGateway.js';
+import { safeMediaUrlSchema } from '../../utils/urlValidator.js';
+import { normalizeStoredMediaUrls, signStoredMediaUrls } from '../../utils/mediaSigning.js';
 
 const ticketQuerySchema = z.object({
   page: z.coerce.number().min(1).default(1),
@@ -17,15 +20,16 @@ const ticketQuerySchema = z.object({
 
 const createTicketSchema = z.object({
   subject: z.string().min(3).max(255),
-  category: z.string().default('General Support'),
+  category: z.string().trim().min(1).max(100).default('General Support'),
   priority: z.enum(['LOW', 'NORMAL', 'HIGH', 'URGENT']).default('NORMAL'),
   bookingId: z.string().uuid().optional(),
-  initialMessage: z.string().min(5),
+  customerId: z.string().uuid().optional(),
+  initialMessage: z.string().min(5).max(4000),
 });
 
 const postMessageSchema = z.object({
-  messageBody: z.string().min(1),
-  attachmentsUrls: z.array(z.string()).default([]),
+  messageBody: z.string().min(1).max(4000),
+  attachmentsUrls: z.array(safeMediaUrlSchema).max(10).default([]),
 });
 
 const updateTicketStatusSchema = z.object({
@@ -36,7 +40,7 @@ const updateTicketStatusSchema = z.object({
 const createReviewSchema = z.object({
   bookingId: z.string().uuid(),
   rating: z.number().int().min(1).max(5),
-  comment: z.string().optional(),
+  comment: z.string().max(2000).optional(),
 });
 
 const moderateReviewSchema = z.object({
@@ -134,8 +138,8 @@ export async function supportRoutes(fastify: FastifyInstance) {
         u.email as "customerEmail",
         sp.full_name as "assignedStaffName"
       FROM support_tickets t
-      JOIN customer_profiles cp ON cp.user_id = t.customer_id
-      JOIN users u ON u.id = cp.user_id
+      LEFT JOIN customer_profiles cp ON cp.user_id = t.customer_id
+      LEFT JOIN users u ON u.id = t.customer_id
       LEFT JOIN staff_profiles sp ON sp.user_id = t.assigned_staff_id
       WHERE t.tenant_id = $1
     `;
@@ -220,14 +224,8 @@ export async function supportRoutes(fastify: FastifyInstance) {
       );
     }
 
-    const { subject, category, priority, bookingId, initialMessage } = parsed.data;
-    const rawCustomerId = (request.body as any)?.customerId;
-    const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-    if (rawCustomerId !== undefined && (typeof rawCustomerId !== 'string' || !UUID_RE.test(rawCustomerId))) {
-      return reply.status(400).send(
-        errorResponse('VALIDATION_ERROR', 'customerId must be a valid UUID.', requestId)
-      );
-    }
+    const { subject, category, priority, bookingId, customerId: parsedCustomerId, initialMessage } = parsed.data;
+    let bookingCustomerId: string | undefined;
 
     // Validate customer ownership of linked booking
     if (bookingId) {
@@ -246,12 +244,13 @@ export async function supportRoutes(fastify: FastifyInstance) {
           errorResponse('FORBIDDEN', 'You can only link support tickets to your own bookings.', requestId)
         );
       }
+      bookingCustomerId = bRes.rows[0].customer_id;
     }
 
-    const ticketNumber = `TICK-${Date.now().toString(36).toUpperCase()}-${Math.floor(100 + Math.random() * 900)}`;
+    const ticketNumber = `TICK-${Date.now().toString(36).toUpperCase()}-${crypto.randomInt(100, 1000)}`;
 
-    const targetCustomerId = rawCustomerId && ['ADMIN', 'STAFF'].includes(request.user!.role)
-      ? String(rawCustomerId)
+    const targetCustomerId = ['ADMIN', 'STAFF'].includes(request.user!.role)
+      ? (parsedCustomerId || bookingCustomerId || userId)
       : userId;
 
     const txOutcome = await withTenantTransaction<
@@ -321,6 +320,11 @@ export async function supportRoutes(fastify: FastifyInstance) {
     const requestId = request.id || `req_${Date.now()}`;
     const tenantId = request.tenantId;
     const { id: ticketId } = request.params as { id: string };
+    if (!z.string().uuid().safeParse(ticketId).success) {
+      return reply.status(400).send(
+        errorResponse('VALIDATION_ERROR', 'Invalid ticket ID format.', requestId)
+      );
+    }
 
     const ticketRes = await tenantQuery(
       `SELECT 
@@ -340,8 +344,8 @@ export async function supportRoutes(fastify: FastifyInstance) {
         t.created_at as "createdAt",
         t.updated_at as "updatedAt"
       FROM support_tickets t
-      JOIN customer_profiles cp ON cp.user_id = t.customer_id
-      JOIN users u ON u.id = cp.user_id
+      LEFT JOIN customer_profiles cp ON cp.user_id = t.customer_id
+      LEFT JOIN users u ON u.id = t.customer_id
       LEFT JOIN bookings b ON b.id = t.booking_id
       LEFT JOIN staff_profiles sp ON sp.user_id = t.assigned_staff_id
       WHERE t.id = $1 AND t.tenant_id = $2`,
@@ -388,7 +392,10 @@ export async function supportRoutes(fastify: FastifyInstance) {
     return reply.status(200).send(
       successResponse({
         ...ticketRes.rows[0],
-        messages: messagesRes.rows
+        messages: messagesRes.rows.map((m: any) => ({
+          ...m,
+          attachmentsUrls: signStoredMediaUrls(m.attachmentsUrls, tenantId),
+        })),
       }, requestId)
     );
   });
@@ -405,6 +412,11 @@ export async function supportRoutes(fastify: FastifyInstance) {
     const tenantId = request.tenantId;
     const userId = request.user!.id;
     const { id: ticketId } = request.params as { id: string };
+    if (!z.string().uuid().safeParse(ticketId).success) {
+      return reply.status(400).send(
+        errorResponse('VALIDATION_ERROR', 'Invalid ticket ID format.', requestId)
+      );
+    }
 
     const parsed = postMessageSchema.safeParse(request.body);
     if (!parsed.success) {
@@ -438,12 +450,13 @@ export async function supportRoutes(fastify: FastifyInstance) {
       );
     }
 
+    const normalizedAttachments = normalizeStoredMediaUrls(parsed.data.attachmentsUrls);
     const msgRow = await withTenantTransaction(tenantId, async (client) => {
       const msgRes = await client.query(
         `INSERT INTO ticket_messages (ticket_id, sender_id, message_body, attachments_urls)
          VALUES ($1, $2, $3, $4)
-         RETURNING id, sender_id, message_body, created_at`,
-        [ticketId, userId, parsed.data.messageBody, JSON.stringify(parsed.data.attachmentsUrls)]
+         RETURNING id, sender_id, message_body, attachments_urls, created_at`,
+        [ticketId, userId, parsed.data.messageBody, JSON.stringify(normalizedAttachments)]
       );
       await client.query(`UPDATE support_tickets SET updated_at = NOW() WHERE id = $1`, [ticketId]);
       return msgRes.rows[0];
@@ -454,6 +467,7 @@ export async function supportRoutes(fastify: FastifyInstance) {
         id: msgRow.id,
         senderId: msgRow.sender_id,
         messageBody: msgRow.message_body,
+        attachmentsUrls: signStoredMediaUrls(msgRow.attachments_urls, tenantId),
         createdAt: msgRow.created_at
       }, requestId)
     );
@@ -471,6 +485,11 @@ export async function supportRoutes(fastify: FastifyInstance) {
     const requestId = request.id || `req_${Date.now()}`;
     const tenantId = request.tenantId;
     const { id: ticketId } = request.params as { id: string };
+    if (!z.string().uuid().safeParse(ticketId).success) {
+      return reply.status(400).send(
+        errorResponse('VALIDATION_ERROR', 'Invalid ticket ID format.', requestId)
+      );
+    }
 
     const parsed = updateTicketStatusSchema.safeParse(request.body);
     if (!parsed.success) {
@@ -534,6 +553,11 @@ export async function supportRoutes(fastify: FastifyInstance) {
     const requestId = request.id || `req_${Date.now()}`;
     const tenantId = request.tenantId;
     const { providerId } = request.query as { providerId?: string };
+    if (providerId && !z.string().uuid().safeParse(providerId).success) {
+      return reply.status(400).send(
+        errorResponse('VALIDATION_ERROR', 'providerId must be a valid UUID.', requestId)
+      );
+    }
 
     let query = `
       SELECT 
@@ -642,7 +666,7 @@ export async function supportRoutes(fastify: FastifyInstance) {
 
   // 8. Moderate Review (Admin)
   fastify.patch('/reviews/:id/moderate', {
-    preHandler: [requirePermission('support:manage')],
+    preHandler: [requirePermission('support:manage'), blockInDemoMode('Moderating customer reviews')],
     schema: {
       tags: ['Support Desk & CRM'],
       summary: 'Admin review moderation toggle',
@@ -652,6 +676,11 @@ export async function supportRoutes(fastify: FastifyInstance) {
     const requestId = request.id || `req_${Date.now()}`;
     const tenantId = request.tenantId;
     const { id: reviewId } = request.params as { id: string };
+    if (!z.string().uuid().safeParse(reviewId).success) {
+      return reply.status(400).send(
+        errorResponse('VALIDATION_ERROR', 'Invalid review ID format.', requestId)
+      );
+    }
 
     const parsed = moderateReviewSchema.safeParse(request.body);
     if (!parsed.success) {
@@ -740,6 +769,7 @@ export async function supportRoutes(fastify: FastifyInstance) {
 
   fastify.post('/sms/send', {
     preHandler: [requirePermission('support:manage')],
+    config: { rateLimit: { max: 20, timeWindow: '1 minute' } },
     schema: {
       tags: ['Support & Communications'],
       summary: 'Send or queue a direct SMS message to a customer or technician',

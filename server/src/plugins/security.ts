@@ -16,15 +16,23 @@ export default fp(async function securityPlugin(fastify: FastifyInstance) {
   });
 
   // 2. Strict Cross-Origin Resource Sharing (CORS)
-  const allowedOrigins = env.CORS_ORIGIN.split(',').map(o => o.trim()).filter(Boolean);
+  const normalizeOrigin = (val: string): string => {
+    try {
+      const u = new URL(val);
+      return u.origin;
+    } catch {
+      return val.replace(/\/$/, '');
+    }
+  };
+  const allowedOrigins = env.CORS_ORIGIN.split(',').map((o) => normalizeOrigin(o.trim())).filter(Boolean);
 
   await fastify.register(cors, {
     origin: (origin, cb) => {
       // Allow requests with no origin (e.g. mobile apps, curl, server-to-server)
       if (!origin) return cb(null, true);
 
-      // Check strict origin whitelist
-      if (allowedOrigins.includes(origin)) {
+      // Check strict origin whitelist (normalized for default :80/:443 ports)
+      if (allowedOrigins.includes(normalizeOrigin(origin))) {
         return cb(null, true);
       }
 

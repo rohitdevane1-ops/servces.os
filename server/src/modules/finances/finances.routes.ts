@@ -211,10 +211,16 @@ async function postProportionalRefundLedger(
   }
 }
 
+const isoDateStringSchema = z.string().trim().refine((v) => !Number.isNaN(Date.parse(v)), {
+  message: 'Invalid ISO-8601 date string.',
+});
+
 const invoiceQuerySchema = z.object({
   page: z.coerce.number().min(1).default(1),
   limit: z.coerce.number().min(1).max(100).default(20),
   status: z.enum(['DRAFT', 'AUTHORIZED', 'PAID', 'PARTIALLY_REFUNDED', 'REFUNDED', 'VOID']).optional(),
+  startDate: isoDateStringSchema.optional(),
+  endDate: isoDateStringSchema.optional(),
 });
 
 const payoutTriggerSchema = z.object({
@@ -344,7 +350,7 @@ export async function financeRoutes(fastify: FastifyInstance) {
     const sig = request.headers['stripe-signature'] as string;
     let event: any = request.body;
 
-    // Enforce HMAC signature verification in production and whenever STRIPE_WEBHOOK_SECRET or STRIPE_SECRET_KEY is configured
+    // Enforce HMAC signature verification in all non-test environments
     if (env.STRIPE_WEBHOOK_SECRET) {
       if (!sig) {
         return reply.status(400).send(
@@ -360,7 +366,7 @@ export async function financeRoutes(fastify: FastifyInstance) {
           errorResponse('INVALID_STRIPE_SIGNATURE', `Signature verification failed: ${sigErr.message}`, requestId)
         );
       }
-    } else if (env.NODE_ENV === 'production' || env.STRIPE_SECRET_KEY) {
+    } else if (env.NODE_ENV !== 'test') {
       return reply.status(500).send(
         errorResponse('WEBHOOK_SECRET_MISSING', 'STRIPE_WEBHOOK_SECRET is required to process inbound webhooks.', requestId)
       );
@@ -577,10 +583,29 @@ export async function financeRoutes(fastify: FastifyInstance) {
           const tx = resolved.row;
           const cumulativeRefunded = Math.max(0, Number(charge.amount_refunded || 0));
           const prevRefunded = Math.max(0, Number(tx.refunded_amount_cents || 0));
-          const totalCents = Number(tx.total_amount_cents || tx.captured_amount_cents || tx.authorized_amount_cents || 0);
-          const capturedCap = Number(tx.captured_amount_cents || 0) > 0
-            ? Number(tx.captured_amount_cents)
-            : totalCents;
+          let txCaptured = Number(tx.captured_amount_cents || 0);
+          if (txCaptured === 0) {
+            const chargeCapturedAmount = Math.max(0, Number(charge.amount_captured || 0));
+            if (charge.captured === true && chargeCapturedAmount > 0) {
+              await client.query(
+                `UPDATE payment_transactions
+                 SET captured_amount_cents = GREATEST(captured_amount_cents, $1),
+                     status = 'SUCCEEDED',
+                     updated_at = NOW()
+                 WHERE id = $2`,
+                [chargeCapturedAmount, tx.id]
+              );
+              txCaptured = chargeCapturedAmount;
+            } else {
+              throw new WebhookAbortError(
+                503,
+                'PAYMENT_NOT_CAPTURED_YET',
+                'Refund webhook arrived before capture settlement; retry shortly.'
+              );
+            }
+          }
+          const totalCents = Number(tx.total_amount_cents || txCaptured || tx.authorized_amount_cents || 0);
+          const capturedCap = txCaptured > 0 ? txCaptured : totalCents;
           const boundedRefunded = Math.min(capturedCap, cumulativeRefunded);
 
           // Deduplicate against already-posted payment_refunds initiated from POST /finances/refunds
@@ -600,6 +625,10 @@ export async function financeRoutes(fastify: FastifyInstance) {
           const stripeRefundIds = Array.isArray(charge.refunds?.data)
             ? charge.refunds.data.map((r: any) => String(r?.id || '')).filter(Boolean)
             : [];
+          const existingRefundIdSet = new Set(
+            existingRefundsRes.rows.map((r) => r.stripe_refund_id).filter((s): s is string => Boolean(s))
+          );
+          const unmatchedStripeRefundIds = stripeRefundIds.filter((rid: string) => !existingRefundIdSet.has(rid));
 
           if (stripeRefundIds.length > 0) {
             await client.query(
@@ -643,14 +672,14 @@ export async function financeRoutes(fastify: FastifyInstance) {
           }
 
           if (deltaRefundCents > 0) {
-            const firstRefundId = stripeRefundIds.length > 0 ? stripeRefundIds[0] : null;
+            const firstRefundId = unmatchedStripeRefundIds.length > 0 ? unmatchedStripeRefundIds[0] : null;
             await client.query(
               `INSERT INTO payment_refunds (
                 tenant_id, payment_transaction_id, invoice_id, booking_id,
                 idempotency_key, stripe_refund_id, stripe_event_id,
                 amount_cents, currency, reason, status, ledger_posted
               ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'SUCCEEDED', TRUE)
-              ON CONFLICT (tenant_id, idempotency_key) DO NOTHING`,
+              ON CONFLICT DO NOTHING`,
               [
                 tx.tenant_id,
                 tx.id,
@@ -961,7 +990,16 @@ export async function financeRoutes(fastify: FastifyInstance) {
     const getOverviewMetricsHandler = async (request: any, reply: any) => {
       const requestId = request.id || `req_${Date.now()}`;
       const tenantId = request.tenantId;
-      const { startDate, endDate } = (request.query || {}) as { startDate?: string; endDate?: string };
+      const dateQueryParsed = z.object({
+        startDate: isoDateStringSchema.optional(),
+        endDate: isoDateStringSchema.optional(),
+      }).safeParse(request.query || {});
+      if (!dateQueryParsed.success) {
+        return reply.status(400).send(
+          errorResponse('VALIDATION_ERROR', 'Invalid startDate or endDate query parameter.', requestId)
+        );
+      }
+      const { startDate, endDate } = dateQueryParsed.data;
 
       const params: any[] = [tenantId];
       let dateFilter = '';
@@ -1072,10 +1110,10 @@ export async function financeRoutes(fastify: FastifyInstance) {
         );
       }
 
-      const { page, limit, status } = parsed.data;
+      const { page, limit, status, startDate, endDate } = parsed.data;
       const offset = (page - 1) * limit;
 
-      let countQuery = `SELECT COUNT(id)::int as total FROM invoices WHERE tenant_id = $1`;
+      let countQuery = `SELECT COUNT(inv.id)::int as total FROM invoices inv WHERE inv.tenant_id = $1`;
       let dataQuery = `
         SELECT 
           inv.id,
@@ -1089,6 +1127,7 @@ export async function financeRoutes(fastify: FastifyInstance) {
           inv.parts_subtotal_cents as "partsSubtotalCents",
           inv.tax_total_cents as "taxTotalCents",
           inv.total_amount_cents as "totalAmountCents",
+          COALESCE(inv.refunded_amount_cents, 0) as "refundedAmountCents",
           inv.status,
           inv.issued_at as "issuedAt",
           inv.paid_at as "paidAt"
@@ -1103,8 +1142,18 @@ export async function financeRoutes(fastify: FastifyInstance) {
       const params: any[] = [tenantId];
       if (status) {
         params.push(status);
-        countQuery += ` AND status = $2`;
-        dataQuery += ` AND inv.status = $2`;
+        countQuery += ` AND inv.status = $${params.length}`;
+        dataQuery += ` AND inv.status = $${params.length}`;
+      }
+      if (startDate) {
+        params.push(startDate);
+        countQuery += ` AND inv.issued_at >= $${params.length}`;
+        dataQuery += ` AND inv.issued_at >= $${params.length}`;
+      }
+      if (endDate) {
+        params.push(endDate);
+        countQuery += ` AND inv.issued_at <= $${params.length}`;
+        dataQuery += ` AND inv.issued_at <= $${params.length}`;
       }
 
       dataQuery += ` ORDER BY inv.issued_at DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`;
@@ -1124,6 +1173,7 @@ export async function financeRoutes(fastify: FastifyInstance) {
             partsSubtotalCents: Number(inv.partsSubtotalCents || 0),
             taxTotalCents: Number(inv.taxTotalCents || 0),
             totalAmountCents: Number(inv.totalAmountCents || 0),
+            refundedAmountCents: Number(inv.refundedAmountCents || 0),
           })),
           requestId,
           {
@@ -1147,6 +1197,9 @@ export async function financeRoutes(fastify: FastifyInstance) {
       const requestId = request.id || `req_${Date.now()}`;
       const tenantId = request.tenantId;
       const { id: invoiceId } = request.params as { id: string };
+      if (!asValidUuid(invoiceId)) {
+        return reply.status(400).send(errorResponse('VALIDATION_ERROR', 'Valid invoice UUID is required.', requestId));
+      }
 
       const invRes = await tenantQuery(
         `SELECT 
@@ -1238,15 +1291,53 @@ export async function financeRoutes(fastify: FastifyInstance) {
       }
 
       const d = parsed.data;
+      const syncInvoiceItems = async (
+        client: pg.PoolClient,
+        invoiceId: string,
+        amounts: {
+          laborCents: number;
+          partsCents: number;
+          diagnosticCents: number;
+          discountCents: number;
+          taxCents: number;
+        }
+      ) => {
+        await client.query(`DELETE FROM invoice_items WHERE invoice_id = $1`, [invoiceId]);
+        const lineItems: Array<{ description: string; type: 'LABOR' | 'PART' | 'DIAGNOSTIC' | 'TAX' | 'DISCOUNT'; unit: number; total: number }> = [];
+        if (amounts.laborCents > 0) {
+          lineItems.push({ description: 'Service Labor', type: 'LABOR', unit: amounts.laborCents, total: amounts.laborCents });
+        }
+        if (amounts.partsCents > 0) {
+          lineItems.push({ description: 'Parts & Materials', type: 'PART', unit: amounts.partsCents, total: amounts.partsCents });
+        }
+        if (amounts.diagnosticCents > 0) {
+          lineItems.push({ description: 'Diagnostic & Dispatch Fee', type: 'DIAGNOSTIC', unit: amounts.diagnosticCents, total: amounts.diagnosticCents });
+        }
+        if (amounts.discountCents > 0) {
+          lineItems.push({ description: 'Promotional Discount', type: 'DISCOUNT', unit: amounts.discountCents, total: -amounts.discountCents });
+        }
+        if (amounts.taxCents > 0) {
+          lineItems.push({ description: 'Tax / VAT / GST', type: 'TAX', unit: amounts.taxCents, total: amounts.taxCents });
+        }
+        for (const item of lineItems) {
+          await client.query(
+            `INSERT INTO invoice_items (invoice_id, description, item_type, quantity, unit_price_cents, total_cents)
+             VALUES ($1, $2, $3, 1.00, $4, $5)`,
+            [invoiceId, item.description, item.type, item.unit, item.total]
+          );
+        }
+      };
+
       const result = await withTenantTransaction(tenantId, async (client) => {
         const bRes = await client.query<{
           id: string;
           booking_reference: string;
+          booking_status: string;
           quoted_price_cents: string | null;
           default_tax_rate_bps: number | null;
           default_platform_commission_bps: number | null;
         }>(
-          `SELECT b.id, b.booking_reference, s.base_price_cents AS quoted_price_cents,
+          `SELECT b.id, b.booking_reference, b.status AS booking_status, s.base_price_cents AS quoted_price_cents,
                   t.default_tax_rate_bps, t.default_platform_commission_bps
            FROM bookings b
            JOIN services s ON s.id = b.service_id
@@ -1261,6 +1352,9 @@ export async function financeRoutes(fastify: FastifyInstance) {
         }
 
         const booking = bRes.rows[0];
+        if (booking.booking_status === 'CANCELLED') {
+          return { error: 'BOOKING_CANCELLED' as const };
+        }
         const taxRateBps = Number(booking.default_tax_rate_bps ?? 500);
         const commissionBpsSnapshot = Number(booking.default_platform_commission_bps ?? 1500);
         const laborCents = d.laborSubtotalCents ?? Number(booking.quoted_price_cents || 10000);
@@ -1277,6 +1371,16 @@ export async function financeRoutes(fastify: FastifyInstance) {
           const curInv = existingInv.rows[0];
           if (curInv.status !== 'DRAFT') {
             return { error: 'INVOICE_LOCKED' as const, status: curInv.status };
+          }
+          const activeTxCheck = await client.query<{ status: string; stripe_payment_intent_id: string | null }>(
+            `SELECT status, stripe_payment_intent_id
+             FROM payment_transactions
+             WHERE invoice_id = $1 AND status = 'REQUIRES_CAPTURE' AND stripe_payment_intent_id IS NOT NULL
+             LIMIT 1`,
+            [curInv.id]
+          );
+          if (activeTxCheck.rows.length > 0) {
+            return { error: 'INVOICE_LOCKED' as const, status: 'REQUIRES_CAPTURE' };
           }
           const upd = await client.query(
             `UPDATE invoices
@@ -1297,10 +1401,23 @@ export async function financeRoutes(fastify: FastifyInstance) {
                        status, notes, issued_at AS "issuedAt"`,
             [laborCents, d.partsSubtotalCents, d.diagnosticFeeCents, d.discountCents, taxRateBps, computedTax, totalCents, commissionBpsSnapshot, d.notes ?? null, curInv.id]
           );
+          await syncInvoiceItems(client, curInv.id, {
+            laborCents,
+            partsCents: d.partsSubtotalCents,
+            diagnosticCents: d.diagnosticFeeCents,
+            discountCents: d.discountCents,
+            taxCents: computedTax,
+          });
+          await client.query(
+            `UPDATE payment_transactions
+             SET authorized_amount_cents = $1, updated_at = NOW()
+             WHERE invoice_id = $2 AND tenant_id = $3 AND status = 'PENDING' AND stripe_payment_intent_id IS NULL`,
+            [totalCents, curInv.id, tenantId]
+          );
           return { invoice: upd.rows[0] };
         }
 
-        const invNumber = `INV-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
+        const invNumber = `INV-${Date.now().toString().slice(-6)}-${crypto.randomInt(100, 1000)}`;
         const ins = await client.query(
           `INSERT INTO invoices (
              tenant_id, booking_id, invoice_number, labor_subtotal_cents, parts_subtotal_cents,
@@ -1313,10 +1430,20 @@ export async function financeRoutes(fastify: FastifyInstance) {
                      status, notes, issued_at AS "issuedAt"`,
           [tenantId, booking.id, invNumber, laborCents, d.partsSubtotalCents, d.diagnosticFeeCents, d.discountCents, taxRateBps, computedTax, totalCents, commissionBpsSnapshot, d.notes ?? null]
         );
+        await syncInvoiceItems(client, ins.rows[0].id, {
+          laborCents,
+          partsCents: d.partsSubtotalCents,
+          diagnosticCents: d.diagnosticFeeCents,
+          discountCents: d.discountCents,
+          taxCents: computedTax,
+        });
         return { invoice: ins.rows[0] };
       });
 
       if ('error' in result) {
+        if (result.error === 'BOOKING_CANCELLED') {
+          return reply.status(409).send(errorResponse('INVALID_BOOKING_STATE', 'Cannot create or edit an invoice for a cancelled booking.', requestId));
+        }
         if (result.error === 'INVOICE_LOCKED') {
           return reply.status(409).send(errorResponse('INVOICE_LOCKED', `Invoice is in ${result.status} state and can no longer be edited.`, requestId));
         }
@@ -1452,11 +1579,33 @@ export async function financeRoutes(fastify: FastifyInstance) {
         tenantId
       );
 
+      // 6. Account 2010 Escrow Net Balance Integrity Check on Completed Bookings
+      const escrowImbalancesRes = await tenantQuery(
+        `SELECT b.id AS booking_id, b.booking_reference, pt.id AS transaction_id,
+                SUM(CASE WHEN la.account_number = '2010' AND le.credit_account_id = la.id THEN le.amount_cents ELSE 0 END)
+                - SUM(CASE WHEN la.account_number = '2010' AND le.debit_account_id = la.id THEN le.amount_cents ELSE 0 END) AS net_2010_cents
+         FROM bookings b
+         JOIN invoices i ON i.booking_id = b.id AND i.tenant_id = b.tenant_id
+         JOIN payment_transactions pt ON pt.invoice_id = i.id AND pt.tenant_id = b.tenant_id
+         JOIN ledger_entries le ON le.transaction_id = pt.id AND le.tenant_id = b.tenant_id
+         JOIN ledger_accounts la ON la.tenant_id = b.tenant_id AND la.account_number = '2010'
+           AND (le.credit_account_id = la.id OR le.debit_account_id = la.id)
+         WHERE b.tenant_id = $1 AND b.status = 'COMPLETED'
+         GROUP BY b.id, b.booking_reference, pt.id
+         HAVING (
+           SUM(CASE WHEN la.account_number = '2010' AND le.credit_account_id = la.id THEN le.amount_cents ELSE 0 END)
+           - SUM(CASE WHEN la.account_number = '2010' AND le.debit_account_id = la.id THEN le.amount_cents ELSE 0 END)
+         ) <> 0`,
+        [tenantId],
+        tenantId
+      );
+
       const isClean = unreconciledPayoutsRes.rowCount === 0 &&
                       unsettledPaymentTxsRes.rowCount === 0 &&
                       mismatchedInvoicesRes.rowCount === 0 &&
                       duplicateLedgersRes.rowCount === 0 &&
-                      quarantinedTxsRes.rowCount === 0;
+                      quarantinedTxsRes.rowCount === 0 &&
+                      escrowImbalancesRes.rowCount === 0;
 
       return reply.status(200).send(
         successResponse({
@@ -1467,12 +1616,14 @@ export async function financeRoutes(fastify: FastifyInstance) {
           mismatchedInvoicesCount: mismatchedInvoicesRes.rowCount,
           duplicateLedgerCount: duplicateLedgersRes.rowCount,
           quarantinedTxsCount: quarantinedTxsRes.rowCount,
+          escrowImbalancesCount: escrowImbalancesRes.rowCount,
           details: {
             unreconciledPayouts: unreconciledPayoutsRes.rows,
             unsettledPaymentTxs: unsettledPaymentTxsRes.rows,
             mismatchedInvoices: mismatchedInvoicesRes.rows,
             duplicateLedgers: duplicateLedgersRes.rows,
-            quarantinedTxs: quarantinedTxsRes.rows
+            quarantinedTxs: quarantinedTxsRes.rows,
+            escrowImbalances: escrowImbalancesRes.rows
           }
         }, requestId)
       );
@@ -1645,14 +1796,14 @@ export async function financeRoutes(fastify: FastifyInstance) {
             COALESCE(SUM(CASE WHEN b.assigned_provider_id = $1 AND b.status = 'COMPLETED'
               THEN GREATEST(
                 0,
-                ROUND(
-                  (GREATEST(0, i.total_amount_cents - COALESCE(i.tax_total_cents, 0))::numeric * GREATEST(0, i.total_amount_cents - COALESCE(i.refunded_amount_cents, 0))::numeric)
+                (GREATEST(0, i.total_amount_cents - COALESCE(i.refunded_amount_cents, 0)) - ROUND(
+                  (COALESCE(i.tax_total_cents, 0)::numeric * GREATEST(0, i.total_amount_cents - COALESCE(i.refunded_amount_cents, 0))::numeric)
                   / GREATEST(1, i.total_amount_cents)::numeric
-                ) - ROUND(
-                  ROUND(
-                    (GREATEST(0, i.total_amount_cents - COALESCE(i.tax_total_cents, 0))::numeric * GREATEST(0, i.total_amount_cents - COALESCE(i.refunded_amount_cents, 0))::numeric)
+                )) - ROUND(
+                  (GREATEST(0, i.total_amount_cents - COALESCE(i.refunded_amount_cents, 0)) - ROUND(
+                    (COALESCE(i.tax_total_cents, 0)::numeric * GREATEST(0, i.total_amount_cents - COALESCE(i.refunded_amount_cents, 0))::numeric)
                     / GREATEST(1, i.total_amount_cents)::numeric
-                  ) * COALESCE(i.commission_bps_snapshot, t.default_platform_commission_bps, 1500) / 10000.0
+                  )) * COALESCE(i.commission_bps_snapshot, t.default_platform_commission_bps, 1500) / 10000.0
                 )
               )
               ELSE 0 END), 0)::bigint
@@ -1936,6 +2087,9 @@ export async function financeRoutes(fastify: FastifyInstance) {
     }, async (request, reply) => {
       const requestId = request.id || `req_${Date.now()}`;
       const { id } = request.params as any;
+      if (!asValidUuid(id)) {
+        return reply.status(400).send(errorResponse('VALIDATION_ERROR', 'Valid payout UUID is required.', requestId));
+      }
       const tenantId = request.tenantId;
 
       // PHASE 1: Fast Read (releases DB tx before Stripe I/O)
@@ -2124,14 +2278,14 @@ export async function financeRoutes(fastify: FastifyInstance) {
           COALESCE(SUM(CASE WHEN b.status = 'COMPLETED' AND i.status IN ('PAID', 'PARTIALLY_REFUNDED')
             THEN GREATEST(
               0,
-              ROUND(
-                (GREATEST(0, i.total_amount_cents - COALESCE(i.tax_total_cents, 0))::numeric * GREATEST(0, i.total_amount_cents - COALESCE(i.refunded_amount_cents, 0))::numeric)
+              (GREATEST(0, i.total_amount_cents - COALESCE(i.refunded_amount_cents, 0)) - ROUND(
+                (COALESCE(i.tax_total_cents, 0)::numeric * GREATEST(0, i.total_amount_cents - COALESCE(i.refunded_amount_cents, 0))::numeric)
                 / GREATEST(1, i.total_amount_cents)::numeric
-              ) - ROUND(
-                ROUND(
-                  (GREATEST(0, i.total_amount_cents - COALESCE(i.tax_total_cents, 0))::numeric * GREATEST(0, i.total_amount_cents - COALESCE(i.refunded_amount_cents, 0))::numeric)
+              )) - ROUND(
+                (GREATEST(0, i.total_amount_cents - COALESCE(i.refunded_amount_cents, 0)) - ROUND(
+                  (COALESCE(i.tax_total_cents, 0)::numeric * GREATEST(0, i.total_amount_cents - COALESCE(i.refunded_amount_cents, 0))::numeric)
                   / GREATEST(1, i.total_amount_cents)::numeric
-                ) * COALESCE(i.commission_bps_snapshot, t.default_platform_commission_bps, 1500) / 10000.0
+                )) * COALESCE(i.commission_bps_snapshot, t.default_platform_commission_bps, 1500) / 10000.0
               )
             )
             ELSE 0 END), 0)::bigint
@@ -2297,6 +2451,13 @@ export async function financeRoutes(fastify: FastifyInstance) {
       }
 
       // Phase 1: Lock target transaction, check idempotency, verify remaining captured capacity, and insert PENDING reservation
+      const refundFingerprint = crypto
+        .createHash('sha256')
+        .update(
+          `${tenantId}:${parsed.data.bookingId || ''}:${parsed.data.invoiceId || ''}:${parsed.data.transactionId || ''}:${parsed.data.amountCents ?? 'FULL'}`
+        )
+        .digest('hex');
+
       const phase1 = await withTenantTransaction<
         | { status: 'RETURN'; httpStatus: number; body: any }
         | {
@@ -2323,8 +2484,9 @@ export async function financeRoutes(fastify: FastifyInstance) {
           invoice_id: string;
           payment_transaction_id: string;
           error_message: string | null;
+          request_fingerprint?: string | null;
         }>(
-          `SELECT id, status, amount_cents, stripe_refund_id, invoice_id, payment_transaction_id, error_message
+          `SELECT id, status, amount_cents, stripe_refund_id, invoice_id, payment_transaction_id, error_message, request_fingerprint
            FROM payment_refunds
            WHERE tenant_id = $1 AND idempotency_key = $2
            FOR UPDATE`,
@@ -2333,6 +2495,13 @@ export async function financeRoutes(fastify: FastifyInstance) {
 
         if (existingRes.rows.length > 0) {
           const existing = existingRes.rows[0];
+          if (existing.request_fingerprint && existing.request_fingerprint !== refundFingerprint) {
+            return {
+              status: 'RETURN',
+              httpStatus: 409,
+              body: errorResponse('IDEMPOTENCY_KEY_MISMATCH', 'Idempotency-Key was previously used with different refund target or amount.', requestId),
+            };
+          }
           if (existing.status === 'SUCCEEDED') {
             const txNow = await client.query(
               `SELECT pt.refunded_amount_cents, i.status AS invoice_status
@@ -2461,8 +2630,8 @@ export async function financeRoutes(fastify: FastifyInstance) {
         const insRes = await client.query<{ id: string }>(
           `INSERT INTO payment_refunds (
             tenant_id, payment_transaction_id, invoice_id, booking_id, initiated_by,
-            idempotency_key, amount_cents, currency, reason, notes, status, ledger_posted
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'PENDING', FALSE)
+            idempotency_key, request_fingerprint, amount_cents, currency, reason, notes, status, ledger_posted
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'PENDING', FALSE)
           RETURNING id`,
           [
             tenantId,
@@ -2471,6 +2640,7 @@ export async function financeRoutes(fastify: FastifyInstance) {
             tx.booking_id,
             request.user!.id,
             idempotencyKey,
+            refundFingerprint,
             requestedAmount,
             (tx.currency || 'AED').toUpperCase(),
             parsed.data.reason,
@@ -3033,11 +3203,44 @@ export async function financeRoutes(fastify: FastifyInstance) {
       const currency = (request.tenant?.currencyCode || 'AED').toUpperCase();
       const rawIdemKey = (request.headers['idempotency-key'] as string | undefined)?.trim();
       const idempotencyKey = rawIdemKey || `bonus_${crypto.randomUUID()}`;
+      const bonusFingerprint = crypto
+        .createHash('sha256')
+        .update(`${tenantId}:${providerId}:${amountCents}:${category}:${reason}`)
+        .digest('hex');
 
       const outcome = await withTenantTransaction<
-        | { ok: true; bonus: any }
+        | { ok: true; statusCode: number; bonus: any }
         | { ok: false; status: number; code: string; message: string }
       >(tenantId, async (client) => {
+        const existingRes = await client.query(
+          `SELECT pb.id, pb.provider_id AS "providerId", pb.amount_cents AS "amountCents", pb.currency,
+                  pb.category, pb.reason, pb.status, pb.created_at AS "createdAt",
+                  pb.request_fingerprint AS "requestFingerprint",
+                  pp.full_name AS "providerName"
+           FROM provider_bonuses pb
+           LEFT JOIN provider_profiles pp ON pp.user_id = pb.provider_id AND pp.tenant_id = pb.tenant_id
+           WHERE pb.tenant_id = $1 AND pb.idempotency_key = $2
+           FOR UPDATE OF pb`,
+          [tenantId, idempotencyKey]
+        );
+        if (existingRes.rows.length > 0) {
+          const ex = existingRes.rows[0];
+          if (ex.requestFingerprint && ex.requestFingerprint !== bonusFingerprint) {
+            return {
+              ok: false,
+              status: 409,
+              code: 'IDEMPOTENCY_KEY_MISMATCH',
+              message: 'Idempotency-Key was previously used with different bonus parameters.',
+            };
+          }
+          const { requestFingerprint: _fp, ...rest } = ex;
+          return {
+            ok: true,
+            statusCode: 200,
+            bonus: { ...rest, amountCents: Number(ex.amountCents), idempotent: true },
+          };
+        }
+
         const techRes = await client.query<{ full_name: string }>(
           `SELECT full_name FROM provider_profiles WHERE user_id = $1 AND tenant_id = $2`,
           [providerId, tenantId]
@@ -3046,22 +3249,11 @@ export async function financeRoutes(fastify: FastifyInstance) {
           return { ok: false, status: 404, code: 'PROVIDER_NOT_FOUND', message: 'Technician profile not found.' };
         }
 
-        const existingRes = await client.query(
-          `SELECT id, provider_id AS "providerId", amount_cents AS "amountCents", currency, category, reason, status, created_at AS "createdAt"
-           FROM provider_bonuses
-           WHERE tenant_id = $1 AND idempotency_key = $2`,
-          [tenantId, idempotencyKey]
-        );
-        if (existingRes.rows.length > 0) {
-          const ex = existingRes.rows[0];
-          return { ok: true, bonus: { ...ex, providerName: techRes.rows[0].full_name, amountCents: Number(ex.amountCents) } };
-        }
-
         const bonusRes = await client.query(
-          `INSERT INTO provider_bonuses (tenant_id, provider_id, awarded_by, amount_cents, currency, category, reason, idempotency_key, status)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'APPROVED')
+          `INSERT INTO provider_bonuses (tenant_id, provider_id, awarded_by, amount_cents, currency, category, reason, idempotency_key, request_fingerprint, status)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'APPROVED')
            RETURNING id, provider_id AS "providerId", amount_cents AS "amountCents", currency, category, reason, status, created_at AS "createdAt"`,
-          [tenantId, providerId, request.user?.id || null, amountCents, currency, category, reason, idempotencyKey]
+          [tenantId, providerId, request.user?.id || null, amountCents, currency, category, reason, idempotencyKey, bonusFingerprint]
         );
         const bonus = bonusRes.rows[0];
 
@@ -3096,14 +3288,14 @@ export async function financeRoutes(fastify: FastifyInstance) {
           [tenantId, request.user?.id || null, request.user?.role || null, bonus.id, JSON.stringify({ providerId, amountCents, reason })]
         );
 
-        return { ok: true, bonus: { ...bonus, providerName: techRes.rows[0].full_name, amountCents: Number(bonus.amountCents) } };
+        return { ok: true, statusCode: 201, bonus: { ...bonus, providerName: techRes.rows[0].full_name, amountCents: Number(bonus.amountCents) } };
       });
 
       if (!outcome.ok) {
         return reply.status(outcome.status).send(errorResponse(outcome.code, outcome.message, requestId));
       }
 
-      return reply.status(201).send(successResponse(outcome.bonus, requestId));
+      return reply.status(outcome.statusCode).send(successResponse(outcome.bonus, requestId));
     });
   });
 }

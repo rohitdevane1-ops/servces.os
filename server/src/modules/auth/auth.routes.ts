@@ -1,3 +1,5 @@
+import crypto from 'node:crypto';
+import jwt from 'jsonwebtoken';
 import { FastifyInstance, FastifyRequest } from 'fastify';
 import bcrypt from 'bcryptjs';
 import { z } from 'zod';
@@ -31,7 +33,12 @@ function isOriginAllowedForCookie(request: FastifyRequest): boolean {
       return false;
     }
   }
-  if (!candidateOrigin) return true;
+  if (!candidateOrigin) {
+    if (env.NODE_ENV === 'production') {
+      return request.headers['sec-fetch-site'] === 'same-origin';
+    }
+    return true;
+  }
   const allowedOrigins = env.CORS_ORIGIN.split(',').map((o) => o.trim()).filter(Boolean);
   if (allowedOrigins.includes(candidateOrigin)) return true;
   if (env.NODE_ENV !== 'production' && isLocalDevOrigin(candidateOrigin)) {
@@ -41,11 +48,75 @@ function isOriginAllowedForCookie(request: FastifyRequest): boolean {
 }
 
 const loginSchema = z.object({
-  email: z.string().email(),
+  identifier: z.string().trim().min(3).max(250).optional(),
+  email: z.string().trim().email().max(250).optional(),
+  phone: z.string().trim().min(7).max(40).optional(),
   password: z.string().min(8),
   role: z.enum(['ADMIN', 'STAFF', 'TECHNICIAN', 'CUSTOMER']).optional(),
   rememberMe: z.boolean().optional(),
+}).refine((d) => Boolean(d.identifier || d.email || d.phone), {
+  message: 'Email address or mobile number is required.',
 });
+
+function normalizePhoneDigits(raw: string): string {
+  return raw.replace(/\D/g, '');
+}
+
+const jwksCache = new Map<string, { fetchedAt: number; keys: any[] }>();
+
+async function verifyExternalOidcJwt(
+  idToken: string,
+  jwksUrl: string,
+  expectedAudience: string,
+  expectedIssuers: string[]
+): Promise<Record<string, any>> {
+  const parts = idToken.split('.');
+  if (parts.length !== 3) {
+    throw new Error('Malformed OIDC ID token.');
+  }
+  const headerJson = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8'));
+  const kid = typeof headerJson?.kid === 'string' ? headerJson.kid : '';
+  const alg = typeof headerJson?.alg === 'string' ? headerJson.alg : '';
+  if (alg !== 'RS256' || !kid) {
+    throw new Error('Unsupported OIDC token signing algorithm or missing key ID.');
+  }
+
+  const loadKey = async (forceRefresh: boolean) => {
+    const cached = jwksCache.get(jwksUrl);
+    if (!forceRefresh && cached && Date.now() - cached.fetchedAt < 10 * 60_000) {
+      const hit = cached.keys.find((k) => k?.kid === kid && k?.kty === 'RSA');
+      if (hit) return hit;
+    }
+    const resp = await fetch(jwksUrl, { signal: AbortSignal.timeout(5000) });
+    if (!resp.ok) {
+      throw new Error(`Unable to fetch identity provider keys (HTTP ${resp.status}).`);
+    }
+    const body = (await resp.json()) as { keys?: any[] };
+    const keys = Array.isArray(body?.keys) ? body.keys : [];
+    jwksCache.set(jwksUrl, { fetchedAt: Date.now(), keys });
+    return keys.find((k) => k?.kid === kid && k?.kty === 'RSA') || null;
+  };
+
+  let jwk = await loadKey(false);
+  if (!jwk) {
+    jwk = await loadKey(true);
+  }
+  if (!jwk) {
+    throw new Error('Matching OIDC signing key not found.');
+  }
+
+  const publicKey = crypto.createPublicKey({ key: jwk, format: 'jwk' });
+  const verified = jwt.verify(idToken, publicKey, {
+    algorithms: ['RS256'],
+    audience: expectedAudience,
+    issuer: expectedIssuers.length === 1 ? expectedIssuers[0] : (expectedIssuers as [string, ...string[]]),
+  });
+
+  if (!verified || typeof verified === 'string') {
+    throw new Error('Invalid OIDC token claims.');
+  }
+  return verified as Record<string, any>;
+}
 
 const mfaVerifySchema = z.object({
   mfaSessionToken: z.string().min(10),
@@ -78,14 +149,17 @@ export async function authRoutes(fastify: FastifyInstance) {
     preHandler: [verifyCaptcha],
     schema: {
       tags: ['Authentication'],
-      summary: 'Authenticate with email and password',
+      summary: 'Authenticate with email or mobile number and password',
       body: {
         type: 'object',
-        required: ['email', 'password'],
+        required: ['password'],
         properties: {
+          identifier: { type: 'string', minLength: 3, maxLength: 250 },
           email: { type: 'string', format: 'email' },
+          phone: { type: 'string', minLength: 7, maxLength: 40 },
           password: { type: 'string', minLength: 8 },
-          role: { type: 'string', enum: ['ADMIN', 'STAFF', 'TECHNICIAN', 'CUSTOMER'] }
+          role: { type: 'string', enum: ['ADMIN', 'STAFF', 'TECHNICIAN', 'CUSTOMER'] },
+          rememberMe: { type: 'boolean' }
         }
       }
     }
@@ -99,12 +173,28 @@ export async function authRoutes(fastify: FastifyInstance) {
       );
     }
 
-    const { email, password, role, rememberMe } = parsed.data;
+    const { identifier, email, phone, password, role, rememberMe } = parsed.data;
+    const rawIdentifier = (identifier || email || phone || '').trim();
+    const isEmailIdentifier = rawIdentifier.includes('@');
+    if (isEmailIdentifier && !z.string().email().safeParse(rawIdentifier).success) {
+      return reply.status(400).send(
+        errorResponse('VALIDATION_ERROR', 'Invalid email address format', requestId)
+      );
+    }
+    const phoneDigits = isEmailIdentifier ? '' : normalizePhoneDigits(rawIdentifier);
+    if (!isEmailIdentifier && (phoneDigits.length < 7 || phoneDigits.length > 16)) {
+      return reply.status(400).send(
+        errorResponse('VALIDATION_ERROR', 'Enter a valid email address or mobile number', requestId)
+      );
+    }
+
     const tenantId = request.tenantId;
 
-    // Query user in current tenant
-    let queryText = 'SELECT * FROM users WHERE tenant_id = $1 AND email = $2';
-    const params: any[] = [tenantId, email.toLowerCase().trim()];
+    // Query user by normalized email OR normalized phone digits within active tenant
+    let queryText = isEmailIdentifier
+      ? 'SELECT * FROM users WHERE tenant_id = $1 AND LOWER(email) = $2'
+      : `SELECT * FROM users WHERE tenant_id = $1 AND regexp_replace(COALESCE(phone, ''), '[^0-9]', '', 'g') = $2`;
+    const params: any[] = [tenantId, isEmailIdentifier ? rawIdentifier.toLowerCase() : phoneDigits];
 
     if (role) {
       queryText += ' AND role = $3';
@@ -165,10 +255,7 @@ export async function authRoutes(fastify: FastifyInstance) {
       );
     }
 
-    // Reset failed login attempts
-    await tenantQuery('UPDATE users SET failed_login_attempts = 0, locked_until = NULL WHERE id = $1', [user.id], tenantId);
-
-    // Check if MFA enabled for user
+    // Check if MFA enabled for user BEFORE resetting failed_login_attempts (prevents MFA lockout bypass)
     const mfaRes = await tenantQuery(
       'SELECT is_enabled FROM user_mfa_credentials WHERE user_id = $1 AND is_enabled = TRUE',
       [user.id],
@@ -193,9 +280,12 @@ export async function authRoutes(fastify: FastifyInstance) {
       );
     }
 
+    // Reset failed login attempts only once authentication fully completes
+    await tenantQuery('UPDATE users SET failed_login_attempts = 0, locked_until = NULL WHERE id = $1', [user.id], tenantId);
+
     const ipAddress = request.ip;
     const userAgent = request.headers['user-agent'];
-    const sessionMeta = await AuthService.createSessionWithMeta(user.id, user.tenant_id, ipAddress, userAgent);
+    const sessionMeta = await AuthService.createSessionWithMeta(user.id, user.tenant_id, ipAddress, userAgent, rememberMe !== false);
 
     // Issue tokens
     const accessToken = AuthService.generateAccessToken({
@@ -259,7 +349,7 @@ export async function authRoutes(fastify: FastifyInstance) {
 
     const { mfaSessionToken, totpCode } = parsed.data;
 
-    let payload: { sub: string; role: string; tenantId: string; email: string };
+    let payload: { sub: string; role: string; tenantId: string; email: string; jti?: string; exp?: number };
     try {
       payload = AuthService.verifyMfaChallengeToken(mfaSessionToken);
     } catch {
@@ -324,6 +414,13 @@ export async function authRoutes(fastify: FastifyInstance) {
 
       return reply.status(401).send(
         errorResponse('INVALID_TOTP_CODE', `The 6-digit verification code is invalid. ${Math.max(0, 5 - attempts)} attempts remaining before temporary lockout.`, requestId)
+      );
+    }
+
+    const jtiConsumed = await AuthService.consumeMfaChallengeJti(payload.jti, payload.sub, payload.tenantId, payload.exp);
+    if (!jtiConsumed) {
+      return reply.status(401).send(
+        errorResponse('MFA_CHALLENGE_REUSED', 'MFA session token has already been used. Please log in again.', requestId)
       );
     }
 
@@ -484,7 +581,7 @@ export async function authRoutes(fastify: FastifyInstance) {
 
     const { mfaSessionToken, backupCode } = parsed.data;
 
-    let payload: { sub: string; role: string; tenantId: string; email: string };
+    let payload: { sub: string; role: string; tenantId: string; email: string; jti?: string; exp?: number };
     try {
       payload = AuthService.verifyMfaChallengeToken(mfaSessionToken);
     } catch {
@@ -549,6 +646,13 @@ export async function authRoutes(fastify: FastifyInstance) {
 
       return reply.status(401).send(
         errorResponse('INVALID_BACKUP_CODE', `Emergency backup code is invalid or has already been used. ${Math.max(0, 5 - attempts)} attempts remaining before temporary lockout.`, requestId)
+      );
+    }
+
+    const jtiConsumed = await AuthService.consumeMfaChallengeJti(payload.jti, payload.sub, payload.tenantId, payload.exp);
+    if (!jtiConsumed) {
+      return reply.status(401).send(
+        errorResponse('MFA_CHALLENGE_REUSED', 'MFA recovery challenge token has already been used. Please log in again.', requestId)
       );
     }
 
@@ -647,7 +751,7 @@ export async function authRoutes(fastify: FastifyInstance) {
       httpOnly: true,
       secure: process.env.NODE_ENV === 'production',
       sameSite: 'lax',
-      maxAge: 30 * 24 * 60 * 60,
+      ...(rotated.rememberMe === false ? {} : { maxAge: 30 * 24 * 60 * 60 }),
     });
 
     const permissions = await AuthService.getUserPermissions(rotated.user.role);
@@ -923,13 +1027,15 @@ export async function authRoutes(fastify: FastifyInstance) {
     }
 
     const user = userRes.rows[0];
+    const sessionMeta = await AuthService.createSessionWithMeta(user.id, user.tenant_id, request.ip, request.headers['user-agent']);
     const accessToken = AuthService.generateAccessToken({
       id: user.id,
       role: user.role,
       tenantId: user.tenant_id,
       email: user.email,
+      sessionId: sessionMeta.sessionId,
     });
-    const refreshToken = await AuthService.createSession(user.id, user.tenant_id, request.ip, request.headers['user-agent']);
+    const refreshToken = sessionMeta.refreshToken;
 
     reply.setCookie('refresh_token', refreshToken, {
       path: '/api/v1/auth',
@@ -1018,10 +1124,12 @@ export async function authRoutes(fastify: FastifyInstance) {
     const tenantId = request.tenantId;
 
     const registerSchema = z.object({
-      email: z.string().trim().email().max(250),
+      email: z.string().trim().email().max(250).optional(),
+      phone: z.string().trim().min(7).max(40).optional(),
       password: z.string().min(8).max(100),
       fullName: z.string().trim().min(2).max(150),
-      phone: z.string().trim().min(5).max(40).optional(),
+    }).refine((d) => Boolean(d.email || d.phone), {
+      message: 'Please provide an email address or mobile number.',
     });
     const parsed = registerSchema.safeParse(request.body);
     if (!parsed.success) {
@@ -1030,17 +1138,39 @@ export async function authRoutes(fastify: FastifyInstance) {
       );
     }
 
-    const emailNormalized = parsed.data.email.toLowerCase();
+    const rawPhone = parsed.data.phone?.trim() || null;
+    const phoneDigits = rawPhone ? normalizePhoneDigits(rawPhone) : '';
+    if (rawPhone && (phoneDigits.length < 7 || phoneDigits.length > 16)) {
+      return reply.status(400).send(
+        errorResponse('VALIDATION_ERROR', 'Please enter a valid mobile number.', requestId)
+      );
+    }
+
+    const emailNormalized = parsed.data.email
+      ? parsed.data.email.toLowerCase()
+      : `phone_${phoneDigits}@phone.serviceos.local`;
     const passwordHash = await AuthService.hashPassword(parsed.data.password);
 
     let createdUser: { id: string; email: string; role: string; tenant_id: string };
     try {
       createdUser = await withTenantTransaction(tenantId, async (client) => {
+        if (phoneDigits) {
+          const dupPhone = await client.query<{ id: string }>(
+            `SELECT id FROM users WHERE tenant_id = $1 AND regexp_replace(COALESCE(phone, ''), '[^0-9]', '', 'g') = $2 LIMIT 1`,
+            [tenantId, phoneDigits]
+          );
+          if (dupPhone.rows.length > 0) {
+            const err: any = new Error('PHONE_ALREADY_REGISTERED');
+            err.code = 'PHONE_ALREADY_REGISTERED';
+            throw err;
+          }
+        }
+
         const uRes = await client.query<{ id: string; email: string; role: string; tenant_id: string }>(
           `INSERT INTO users (tenant_id, email, phone, password_hash, role, is_active, is_verified)
            VALUES ($1, $2, $3, $4, 'CUSTOMER', TRUE, TRUE)
            RETURNING id, email, role, tenant_id`,
-          [tenantId, emailNormalized, parsed.data.phone || null, passwordHash]
+          [tenantId, emailNormalized, rawPhone, passwordHash]
         );
         const u = uRes.rows[0];
         await client.query(
@@ -1051,6 +1181,11 @@ export async function authRoutes(fastify: FastifyInstance) {
         return u;
       });
     } catch (err: any) {
+      if (err?.code === 'PHONE_ALREADY_REGISTERED') {
+        return reply.status(409).send(
+          errorResponse('PHONE_ALREADY_REGISTERED', 'An account with this mobile number already exists in this organization.', requestId)
+        );
+      }
       if (err?.code === '23505') {
         return reply.status(409).send(
           errorResponse('EMAIL_ALREADY_REGISTERED', 'An account with this email already exists in this organization.', requestId)
@@ -1059,18 +1194,20 @@ export async function authRoutes(fastify: FastifyInstance) {
       throw err;
     }
 
-    const accessToken = AuthService.generateAccessToken({
-      id: createdUser.id,
-      role: createdUser.role,
-      tenantId: createdUser.tenant_id,
-      email: createdUser.email,
-    });
-    const refreshToken = await AuthService.createSession(
+    const sessionMeta = await AuthService.createSessionWithMeta(
       createdUser.id,
       createdUser.tenant_id,
       request.ip,
       request.headers['user-agent']
     );
+    const accessToken = AuthService.generateAccessToken({
+      id: createdUser.id,
+      role: createdUser.role,
+      tenantId: createdUser.tenant_id,
+      email: createdUser.email,
+      sessionId: sessionMeta.sessionId,
+    });
+    const refreshToken = sessionMeta.refreshToken;
 
     reply.setCookie('refresh_token', refreshToken, {
       path: '/api/v1/auth',
@@ -1103,7 +1240,7 @@ export async function authRoutes(fastify: FastifyInstance) {
   // 12. Forgot Password (Anti-Enumeration)
   fastify.post('/forgot-password', {
     config: { rateLimit: { max: 5, timeWindow: '1 minute' } },
-    preHandler: [verifyCaptcha],
+    preHandler: [verifyCaptcha, blockInDemoMode('Password reset requests')],
     schema: {
       tags: ['Authentication'],
       summary: 'Initiate password reset flow (anti-enumeration)',
@@ -1147,6 +1284,7 @@ export async function authRoutes(fastify: FastifyInstance) {
   // 13. Consume Password Reset Token
   fastify.post('/reset-password', {
     config: { rateLimit: { max: 5, timeWindow: '1 minute' } },
+    preHandler: [blockInDemoMode('Password reset confirmation')],
     schema: {
       tags: ['Authentication'],
       summary: 'Reset account password using a single-use token',
@@ -1289,6 +1427,21 @@ export async function authRoutes(fastify: FastifyInstance) {
         userId = decoded.sub;
         tenantId = decoded.tenantId;
         sessionIdToUnlock = decoded.sid ?? null;
+        if (sessionIdToUnlock) {
+          const sCheck = await tenantQuery<{ revoked_at: Date | null; expires_at: Date }>(
+            `SELECT revoked_at, expires_at FROM user_sessions WHERE id = $1 AND user_id = $2 AND tenant_id = $3`,
+            [sessionIdToUnlock, userId, tenantId],
+            tenantId
+          );
+          if (
+            sCheck.rows.length === 0 ||
+            sCheck.rows[0].revoked_at ||
+            new Date(sCheck.rows[0].expires_at) <= new Date()
+          ) {
+            userId = null;
+            sessionIdToUnlock = null;
+          }
+        }
       } catch {
         // Fall through to cookie check
       }
@@ -1382,14 +1535,20 @@ export async function authRoutes(fastify: FastifyInstance) {
 
     if (sessionIdToUnlock) {
       await tenantQuery(
-        `UPDATE user_sessions SET locked_at = NULL WHERE id = $1`,
+        `UPDATE user_sessions SET locked_at = NULL WHERE id = $1 AND revoked_at IS NULL`,
         [sessionIdToUnlock],
         tenantId
       );
     } else if (cookieToken) {
       await tenantQuery(
-        `UPDATE user_sessions SET locked_at = NULL WHERE user_id = $1 AND refresh_token_hash = $2`,
+        `UPDATE user_sessions SET locked_at = NULL WHERE user_id = $1 AND refresh_token_hash = $2 AND revoked_at IS NULL`,
         [userId, AuthService.hashToken(cookieToken)],
+        tenantId
+      );
+    } else {
+      await tenantQuery(
+        `UPDATE user_sessions SET locked_at = NULL WHERE user_id = $1 AND revoked_at IS NULL`,
+        [userId],
         tenantId
       );
     }
@@ -1405,5 +1564,263 @@ export async function authRoutes(fastify: FastifyInstance) {
     return reply.status(200).send(
       successResponse({ verified: true, verifiedAt: new Date().toISOString(), accessToken }, requestId)
     );
+  });
+
+  // 16. Google OAuth ID Token Sign-In (Android Credential Manager / iOS / Web)
+  fastify.post('/oauth/google', {
+    config: { rateLimit: { max: 10, timeWindow: '1 minute' } },
+    schema: {
+      tags: ['Authentication'],
+      summary: 'Authenticate or register a customer using a verified Google ID token',
+    },
+  }, async (request, reply) => {
+    const requestId = request.id || `req_${Date.now()}`;
+    const googleClientId = env.GOOGLE_CLIENT_ID?.trim();
+    if (!googleClientId) {
+      return reply.status(503).send(
+        errorResponse(
+          'OAUTH_NOT_CONFIGURED',
+          'Google Sign-In is not configured on this server. Set GOOGLE_CLIENT_ID in environment variables.',
+          requestId
+        )
+      );
+    }
+
+    const parsed = z.object({
+      idToken: z.string().min(20).max(8192),
+    }).safeParse(request.body);
+    if (!parsed.success) {
+      return reply.status(400).send(
+        errorResponse('VALIDATION_ERROR', 'Valid Google idToken is required.', requestId)
+      );
+    }
+
+    let claims: Record<string, any>;
+    try {
+      claims = await verifyExternalOidcJwt(
+        parsed.data.idToken,
+        'https://www.googleapis.com/oauth2/v3/certs',
+        googleClientId,
+        ['https://accounts.google.com', 'accounts.google.com']
+      );
+    } catch (err: any) {
+      return reply.status(401).send(
+        errorResponse('INVALID_OAUTH_TOKEN', err?.message || 'Google ID token verification failed.', requestId)
+      );
+    }
+
+    if (claims.email_verified !== true || typeof claims.email !== 'string') {
+      return reply.status(401).send(
+        errorResponse('EMAIL_NOT_VERIFIED', 'Google account email must be verified.', requestId)
+      );
+    }
+
+    const emailNormalized = claims.email.trim().toLowerCase();
+    const displayName = (typeof claims.name === 'string' && claims.name.trim()) || emailNormalized.split('@')[0];
+    const tenantId = request.tenantId;
+
+    const existing = await tenantQuery<{ id: string; email: string; role: string; is_active: boolean; locked_until: Date | null }>(
+      `SELECT id, email, role, is_active, locked_until FROM users WHERE tenant_id = $1 AND LOWER(email) = $2 LIMIT 1`,
+      [tenantId, emailNormalized],
+      tenantId
+    );
+
+    let userRecord: { id: string; email: string; role: string };
+    if (existing.rows.length > 0) {
+      const u = existing.rows[0];
+      if (!u.is_active) {
+        return reply.status(403).send(errorResponse('ACCOUNT_INACTIVE', 'Account is deactivated.', requestId));
+      }
+      if (u.locked_until && new Date(u.locked_until) > new Date()) {
+        return reply.status(423).send(errorResponse('ACCOUNT_LOCKED', 'Account is temporarily locked.', requestId));
+      }
+      userRecord = { id: u.id, email: u.email, role: u.role };
+    } else {
+      const randomPasswordHash = await AuthService.hashPassword(crypto.randomBytes(32).toString('hex'));
+      userRecord = await withTenantTransaction(tenantId, async (client) => {
+        const uRes = await client.query<{ id: string; email: string; role: string }>(
+          `INSERT INTO users (tenant_id, email, password_hash, role, is_active, is_verified)
+           VALUES ($1, $2, $3, 'CUSTOMER', TRUE, TRUE)
+           RETURNING id, email, role`,
+          [tenantId, emailNormalized, randomPasswordHash]
+        );
+        const created = uRes.rows[0];
+        await client.query(
+          `INSERT INTO customer_profiles (user_id, tenant_id, full_name, avatar_url)
+           VALUES ($1, $2, $3, $4) ON CONFLICT (user_id) DO NOTHING`,
+          [created.id, tenantId, displayName, typeof claims.picture === 'string' ? claims.picture : null]
+        );
+        return created;
+      });
+    }
+
+    const sessionMeta = await AuthService.createSessionWithMeta(
+      userRecord.id,
+      tenantId,
+      request.ip,
+      request.headers['user-agent'],
+      true
+    );
+    const accessToken = AuthService.generateAccessToken({
+      id: userRecord.id,
+      role: userRecord.role,
+      tenantId,
+      email: userRecord.email,
+      sessionId: sessionMeta.sessionId,
+    });
+    const mobileClient = isMobile(request.headers['x-client-platform']);
+    const permissions = await AuthService.getUserPermissions(userRecord.role);
+
+    return reply.status(200).send(
+      successResponse({
+        accessToken,
+        ...(mobileClient ? { refreshToken: sessionMeta.refreshToken } : {}),
+        sessionCreatedAt: sessionMeta.sessionCreatedAt,
+        user: {
+          id: userRecord.id,
+          email: userRecord.email,
+          fullName: displayName,
+          role: userRecord.role,
+          tenantId,
+        },
+        permissions,
+      }, requestId)
+    );
+  });
+
+  // 17. Sign in with Apple ID Token Verification
+  fastify.post('/oauth/apple', {
+    config: { rateLimit: { max: 10, timeWindow: '1 minute' } },
+    schema: {
+      tags: ['Authentication'],
+      summary: 'Authenticate or register a customer using a verified Apple Sign-In ID token',
+    },
+  }, async (request, reply) => {
+    const requestId = request.id || `req_${Date.now()}`;
+    const appleClientId = env.APPLE_CLIENT_ID?.trim();
+    if (!appleClientId) {
+      return reply.status(503).send(
+        errorResponse(
+          'OAUTH_NOT_CONFIGURED',
+          'Sign in with Apple is not configured on this server. Set APPLE_CLIENT_ID in environment variables.',
+          requestId
+        )
+      );
+    }
+
+    const parsed = z.object({
+      idToken: z.string().min(20).max(8192),
+      fullName: z.string().trim().min(1).max(150).optional(),
+    }).safeParse(request.body);
+    if (!parsed.success) {
+      return reply.status(400).send(
+        errorResponse('VALIDATION_ERROR', 'Valid Apple idToken is required.', requestId)
+      );
+    }
+
+    let claims: Record<string, any>;
+    try {
+      claims = await verifyExternalOidcJwt(
+        parsed.data.idToken,
+        'https://appleid.apple.com/auth/keys',
+        appleClientId,
+        ['https://appleid.apple.com']
+      );
+    } catch (err: any) {
+      return reply.status(401).send(
+        errorResponse('INVALID_OAUTH_TOKEN', err?.message || 'Apple ID token verification failed.', requestId)
+      );
+    }
+
+    const sub = typeof claims.sub === 'string' ? claims.sub.trim() : '';
+    const rawEmail = typeof claims.email === 'string' ? claims.email.trim().toLowerCase() : '';
+    if (!rawEmail && !sub) {
+      return reply.status(401).send(
+        errorResponse('INVALID_OAUTH_TOKEN', 'Apple ID token missing subject identifier.', requestId)
+      );
+    }
+    const emailNormalized = rawEmail || `apple_${crypto.createHash('sha256').update(sub).digest('hex').slice(0, 24)}@apple.serviceos.local`;
+    const displayName = parsed.data.fullName || emailNormalized.split('@')[0];
+    const tenantId = request.tenantId;
+
+    const existing = await tenantQuery<{ id: string; email: string; role: string; is_active: boolean; locked_until: Date | null }>(
+      `SELECT id, email, role, is_active, locked_until FROM users WHERE tenant_id = $1 AND LOWER(email) = $2 LIMIT 1`,
+      [tenantId, emailNormalized],
+      tenantId
+    );
+
+    let userRecord: { id: string; email: string; role: string };
+    if (existing.rows.length > 0) {
+      const u = existing.rows[0];
+      if (!u.is_active) {
+        return reply.status(403).send(errorResponse('ACCOUNT_INACTIVE', 'Account is deactivated.', requestId));
+      }
+      if (u.locked_until && new Date(u.locked_until) > new Date()) {
+        return reply.status(423).send(errorResponse('ACCOUNT_LOCKED', 'Account is temporarily locked.', requestId));
+      }
+      userRecord = { id: u.id, email: u.email, role: u.role };
+    } else {
+      const randomPasswordHash = await AuthService.hashPassword(crypto.randomBytes(32).toString('hex'));
+      userRecord = await withTenantTransaction(tenantId, async (client) => {
+        const uRes = await client.query<{ id: string; email: string; role: string }>(
+          `INSERT INTO users (tenant_id, email, password_hash, role, is_active, is_verified)
+           VALUES ($1, $2, $3, 'CUSTOMER', TRUE, TRUE)
+           RETURNING id, email, role`,
+          [tenantId, emailNormalized, randomPasswordHash]
+        );
+        const created = uRes.rows[0];
+        await client.query(
+          `INSERT INTO customer_profiles (user_id, tenant_id, full_name)
+           VALUES ($1, $2, $3) ON CONFLICT (user_id) DO NOTHING`,
+          [created.id, tenantId, displayName]
+        );
+        return created;
+      });
+    }
+
+    const sessionMeta = await AuthService.createSessionWithMeta(
+      userRecord.id,
+      tenantId,
+      request.ip,
+      request.headers['user-agent'],
+      true
+    );
+    const accessToken = AuthService.generateAccessToken({
+      id: userRecord.id,
+      role: userRecord.role,
+      tenantId,
+      email: userRecord.email,
+      sessionId: sessionMeta.sessionId,
+    });
+    const mobileClient = isMobile(request.headers['x-client-platform']);
+    const permissions = await AuthService.getUserPermissions(userRecord.role);
+
+    return reply.status(200).send(
+      successResponse({
+        accessToken,
+        ...(mobileClient ? { refreshToken: sessionMeta.refreshToken } : {}),
+        sessionCreatedAt: sessionMeta.sessionCreatedAt,
+        user: {
+          id: userRecord.id,
+          email: userRecord.email,
+          fullName: displayName,
+          role: userRecord.role,
+          tenantId,
+        },
+        permissions,
+      }, requestId)
+    );
+  });
+
+  // 18. Apple Web OAuth form_post Redirect Bridge -> Android Deep Link (serviceos://auth/apple)
+  fastify.post('/oauth/apple/callback', {
+    config: { rateLimit: { max: 20, timeWindow: '1 minute' } },
+  }, async (request, reply) => {
+    const body = (request.body || {}) as Record<string, any>;
+    const idToken = typeof body.id_token === 'string' ? body.id_token.trim() : '';
+    if (!/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(idToken)) {
+      return reply.redirect('serviceos://auth/apple?error=invalid_apple_callback', 302);
+    }
+    return reply.redirect(`serviceos://auth/apple?id_token=${encodeURIComponent(idToken)}`, 302);
   });
 }

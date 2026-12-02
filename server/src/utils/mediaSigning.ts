@@ -1,12 +1,19 @@
 import crypto from 'node:crypto';
 import { env } from '../config/env.js';
 
-const SAFE_FILENAME_REGEX = /^[a-zA-Z0-9._-]+$/;
+const SAFE_FILENAME_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const UPLOAD_PATH_REGEX = /^\/api\/v1\/uploads\/([0-9a-f-]{36})\/([a-zA-Z0-9._-]+)(?:\?.*)?$/i;
 
-function getUploadSigningSecret(): string {
-  return env.APP_ENCRYPTION_KEY;
+function getUploadSigningSecret(): Buffer {
+  const masterKey = Buffer.from(env.APP_ENCRYPTION_KEY, 'utf8');
+  return Buffer.from(
+    crypto.hkdfSync('sha256', masterKey, Buffer.alloc(0), Buffer.from('serviceos:media-url-hmac:v1'), 32)
+  );
+}
+
+export function isSafeMediaFilename(filename: string): boolean {
+  return SAFE_FILENAME_REGEX.test(filename) && !filename.includes('..');
 }
 
 export function signUploadPath(tenantId: string, filename: string, exp: number): string {
@@ -22,7 +29,7 @@ export function verifyUploadSignature(
   exp: number,
   sig: string
 ): boolean {
-  if (!UUID_REGEX.test(tenantId) || !SAFE_FILENAME_REGEX.test(filename)) {
+  if (!UUID_REGEX.test(tenantId) || !isSafeMediaFilename(filename)) {
     return false;
   }
   const expected = signUploadPath(tenantId, filename, exp);
@@ -66,7 +73,7 @@ export function signStoredMediaUrl(
 
   const tenantId = match[1];
   const filename = match[2];
-  if (!UUID_REGEX.test(tenantId) || !SAFE_FILENAME_REGEX.test(filename)) {
+  if (!UUID_REGEX.test(tenantId) || !isSafeMediaFilename(filename)) {
     return trimmed;
   }
   if (expectedTenantId && tenantId.toLowerCase() !== expectedTenantId.toLowerCase()) {

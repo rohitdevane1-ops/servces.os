@@ -52,7 +52,24 @@ export async function verifyDatabaseSchema(): Promise<{
     'audit_logs',
     'tenant_cms_configs',
     'integration_configs',
-    'installer_provision_logs'
+    'installer_provision_logs',
+    'customer_family_members',
+    'customer_emergency_contacts',
+    'customer_favourite_technicians',
+    'promo_offers',
+    'amc_plans',
+    'customer_amc_subscriptions',
+    'booking_reviews_and_tips',
+    'referral_records',
+    'app_notifications',
+    'technician_work_gallery',
+    'technician_documents',
+    'technician_leave_requests',
+    'technician_warranty_claims',
+    'technician_incentives',
+    'cms_content_items',
+    'contact_and_applications',
+    'mfa_consumed_challenges'
   ];
 
   try {

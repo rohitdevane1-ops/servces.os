@@ -87,8 +87,8 @@ const updateSystemConfigSchema = z.object({
   tagline: z.string().trim().max(255).nullable().optional(),
   primaryColor: z.string().trim().regex(/^#[0-9a-fA-F]{6}$/).optional(),
   currencyCode: z.string().trim().length(3).transform((s) => s.toUpperCase()).optional(),
-  currencySymbol: z.string().trim().min(1).max(10).optional(),
-  timezone: z.string().trim().min(2).max(80).optional(),
+  currencySymbol: z.string().trim().min(1).max(5).optional(),
+  timezone: z.string().trim().min(2).max(50).optional(),
   commissionBps: z.number().int().min(0).max(5000).optional(),
   taxRateBps: z.number().int().min(0).max(5000).optional(),
   taxName: z.string().trim().min(1).max(40).optional(),
@@ -153,15 +153,17 @@ export async function systemRoutes(fastify: FastifyInstance) {
         tRes = await pool.query(
           `SELECT id, ${TENANT_BRAND_COLS} FROM tenants
            WHERE (custom_domain = $1 OR slug = $2) AND is_active = TRUE
-           ORDER BY (custom_domain = $1) DESC
+           ORDER BY (custom_domain = $1) DESC NULLS LAST
            LIMIT 1`,
           [rawHost, rawHost.split('.')[0]]
         );
         if (tRes.rows.length === 0) {
-          tRes = await pool.query(`SELECT id, ${TENANT_BRAND_COLS} FROM tenants WHERE is_active = TRUE ORDER BY created_at ASC LIMIT 1`);
+          const singleRes = await pool.query(`SELECT id, ${TENANT_BRAND_COLS} FROM tenants WHERE is_active = TRUE ORDER BY created_at ASC LIMIT 2`);
+          tRes = singleRes.rows.length === 1 ? singleRes : { rows: [] as any[] };
         }
       } else {
-        tRes = await pool.query(`SELECT id, ${TENANT_BRAND_COLS} FROM tenants WHERE is_active = TRUE ORDER BY created_at ASC LIMIT 1`);
+        const singleRes = await pool.query(`SELECT id, ${TENANT_BRAND_COLS} FROM tenants WHERE is_active = TRUE ORDER BY created_at ASC LIMIT 2`);
+        tRes = singleRes.rows.length === 1 ? singleRes : { rows: [] as any[] };
       }
 
       if (tRes.rows.length > 0) {
@@ -181,7 +183,7 @@ export async function systemRoutes(fastify: FastifyInstance) {
         try {
           const tenantGateway = await getTenantPaymentGateway(resolvedTenantId);
           paymentGatewayConfigured = tenantGateway.isConfigured;
-          const sec = await resolveTenantIntegrationSecrets(resolvedTenantId);
+          const sec = tenantGateway.secrets;
           smsConfigured = Boolean(
             sec.twilioEnabled && sec.twilioAccountSid && sec.twilioAuthToken && sec.twilioFromNumber
           );
@@ -200,6 +202,10 @@ export async function systemRoutes(fastify: FastifyInstance) {
       ? ['en', 'ar']
       : ['en', 'ar', defaultLocale];
 
+    const rawStripePubKey = env.STRIPE_PUBLISHABLE_KEY?.trim();
+    const stripePublishableKey =
+      rawStripePubKey && !rawStripePubKey.includes('your_stripe') ? rawStripePubKey : null;
+
     return reply.status(200).send(
       successResponse({
         demoMode: isDemoModeEnabled(),
@@ -208,7 +214,7 @@ export async function systemRoutes(fastify: FastifyInstance) {
         smsConfigured,
         captchaEnforced: env.CAPTCHA_ENFORCED === 'true',
         captchaSiteKey: env.CAPTCHA_SITE_KEY || null,
-        stripePublishableKey: env.STRIPE_PUBLISHABLE_KEY || null,
+        stripePublishableKey,
         defaultCurrency: tenantBrand?.currencyCode || env.DEFAULT_CURRENCY_CODE || 'AED',
         defaultVatPercent: tenantBrand?.vatPercent ?? (env.DEFAULT_TAX_RATE_BPS / 100),
         defaultTaxName: tenantBrand?.taxName || 'VAT',
@@ -216,6 +222,12 @@ export async function systemRoutes(fastify: FastifyInstance) {
         defaultDistanceUnit: tenantBrand?.distanceUnit || 'km',
         supportedLocales,
         pricingConfig: tenantBrand?.pricingConfig || null,
+        oauth: {
+          googleEnabled: Boolean(env.GOOGLE_CLIENT_ID?.trim()),
+          googleClientId: env.GOOGLE_CLIENT_ID?.trim() || null,
+          appleEnabled: Boolean(env.APPLE_CLIENT_ID?.trim()),
+          appleClientId: env.APPLE_CLIENT_ID?.trim() || null,
+        },
         tenant: tenantBrand,
       }, request.id || `req_${Date.now()}`)
     );
@@ -346,7 +358,7 @@ export async function systemRoutes(fastify: FastifyInstance) {
     };
 
   fastify.put('/config', {
-    preHandler: [authenticate, requirePermission('system:settings:update'), blockInDemoMode('Updating tenant system configuration')],
+    preHandler: [requirePermission('system:settings:update'), blockInDemoMode('Updating tenant system configuration')],
     schema: {
       tags: ['System & Integrations'],
       summary: 'Update tenant branding, localization, tax rate, and operating parameters',
@@ -355,7 +367,7 @@ export async function systemRoutes(fastify: FastifyInstance) {
   }, updateConfigHandler);
 
   fastify.put('/settings', {
-    preHandler: [authenticate, requirePermission('system:settings:update'), blockInDemoMode('Updating tenant system configuration')],
+    preHandler: [requirePermission('system:settings:update'), blockInDemoMode('Updating tenant system configuration')],
     schema: {
       tags: ['System & Integrations'],
       summary: 'Update tenant branding, localization, tax rate, and operating parameters (alias)',
@@ -365,7 +377,7 @@ export async function systemRoutes(fastify: FastifyInstance) {
 
   // 2b. Read Paginated Tenant Audit Logs (Admin Only)
   fastify.get('/audit-logs', {
-    preHandler: [authenticate, requirePermission('system:settings:update')],
+    preHandler: [requirePermission('system:settings:update')],
     schema: {
       tags: ['System & Integrations'],
       summary: 'Get paginated tenant security and operational audit logs',
@@ -435,7 +447,7 @@ export async function systemRoutes(fastify: FastifyInstance) {
 
   // 3. Read Masked Tenant Integration Configs (Admin Only)
   fastify.get('/integrations', {
-    preHandler: [authenticate, requirePermission('system:settings:update')],
+    preHandler: [requirePermission('system:settings:update')],
     schema: {
       tags: ['System & Integrations'],
       summary: 'Get tenant integration toggles, non-sensitive settings, and masked credential previews',
@@ -482,7 +494,7 @@ export async function systemRoutes(fastify: FastifyInstance) {
 
   // 4. Update Tenant Integration Configs with AES-256-GCM Secret Encryption (Admin Only, Blocked in Demo)
   fastify.put('/integrations', {
-    preHandler: [authenticate, requirePermission('system:settings:update'), blockInDemoMode('Updating payment and integration credentials')],
+    preHandler: [requirePermission('system:settings:update'), blockInDemoMode('Updating payment and integration credentials')],
     schema: {
       tags: ['System & Integrations'],
       summary: 'Update tenant integrations and store encrypted secrets at rest via AES-256-GCM',

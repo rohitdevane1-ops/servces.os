@@ -50,7 +50,7 @@ export function isLocalDbHost(connectionString?: string): boolean {
   }
 }
 
-function resolveSslConfig(connectionString?: string): boolean | { rejectUnauthorized: boolean } {
+export function resolveSslConfig(connectionString?: string): boolean | { rejectUnauthorized: boolean } {
   const dbSsl = process.env.DB_SSL?.toLowerCase();
   const rejectUnauthorized = process.env.DB_SSL_REJECT_UNAUTHORIZED === 'false' ? false : true;
 
@@ -119,6 +119,9 @@ export async function tenantQuery<T extends pg.QueryResultRow = any>(
 ): Promise<pg.QueryResult<T>> {
   const tenantId = explicitTenantId ?? getActiveTenantId();
   if (!tenantId) {
+    if (process.env.NODE_ENV !== 'test') {
+      console.warn('[Database Security Warning] tenantQuery executed without tenantId context:', text.substring(0, 80));
+    }
     return targetPool.query<T>(text, params);
   }
   return withTenantTransaction<pg.QueryResult<T>>(
