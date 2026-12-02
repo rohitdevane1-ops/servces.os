@@ -37,31 +37,31 @@ private fun resolveServiceVisualStyle(title: String): ServiceVisualStyle {
     return when {
         lower.contains("ac") || lower.contains("hvac") || lower.contains("chiller") || lower.contains("cool") || lower.contains("duct") ->
             ServiceVisualStyle(
-                gradientColors = listOf(Color(0xFF0284C7), Color(0xFF4F46E5), Color(0xFF6366F1)),
+                gradientColors = listOf(Color(0xFF082C3B), Color(0xFF0F3F52), Color(0xFF087B59)),
                 icon = Icons.Default.AcUnit,
                 badgeLabel = "HVAC Climate Care"
             )
         lower.contains("plumb") || lower.contains("leak") || lower.contains("pipe") || lower.contains("water") || lower.contains("drain") ->
             ServiceVisualStyle(
-                gradientColors = listOf(Color(0xFF2563EB), Color(0xFF4F46E5), Color(0xFF7C3AED)),
+                gradientColors = listOf(Color(0xFF082C3B), Color(0xFF134E5E), Color(0xFF087B59)),
                 icon = Icons.Default.Plumbing,
                 badgeLabel = "Plumbing & Water"
             )
         lower.contains("electr") || lower.contains("power") || lower.contains("panel") || lower.contains("light") ->
             ServiceVisualStyle(
-                gradientColors = listOf(Color(0xFF4338CA), Color(0xFF6366F1), Color(0xFF9333EA)),
+                gradientColors = listOf(Color(0xFF082C3B), Color(0xFF0F3F52), Color(0xFFF97316)),
                 icon = Icons.Default.Bolt,
                 badgeLabel = "Electrical Pro"
             )
         lower.contains("clean") || lower.contains("sanit") || lower.contains("maid") || lower.contains("deep") ->
             ServiceVisualStyle(
-                gradientColors = listOf(Color(0xFF0D9488), Color(0xFF0EA5E9), Color(0xFF4F46E5)),
+                gradientColors = listOf(Color(0xFF087B59), Color(0xFF0F3F52), Color(0xFF10B981)),
                 icon = Icons.Default.CleaningServices,
                 badgeLabel = "Deep Sanitization"
             )
         else ->
             ServiceVisualStyle(
-                gradientColors = listOf(Color(0xFF4F46E5), Color(0xFF6366F1), Color(0xFF7C3AED)),
+                gradientColors = listOf(Color(0xFF082C3B), Color(0xFF0F3F52), Color(0xFF087B59)),
                 icon = Icons.Default.HomeRepairService,
                 badgeLabel = "Verified Home Service"
             )
@@ -297,7 +297,7 @@ fun ServiceCard(
                             .clip(RoundedCornerShape(12.dp))
                             .background(
                                 Brush.linearGradient(
-                                    colors = listOf(Color(0xFF4F46E5), Color(0xFF7C3AED))
+                                    colors = listOf(Color(0xFF087B59), Color(0xFF10B981))
                                 )
                             )
                             .clickable { onBookClick() }

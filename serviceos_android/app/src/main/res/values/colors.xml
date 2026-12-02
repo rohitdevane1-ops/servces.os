@@ -1,19 +1,19 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Day Vision Tokens -->
-    <color name="day_canvas">#F8FAFC</color>
+    <!-- Day Vision Tokens (Navy Emerald Service Pro) -->
+    <color name="day_canvas">#F7F9FC</color>
     <color name="day_surface">#FFFFFF</color>
-    <color name="day_primary">#6366F1</color>
-    <color name="day_accent">#7C3AED</color>
-    <color name="day_text_primary">#0F172A</color>
+    <color name="day_primary">#087B59</color>
+    <color name="day_accent">#F97316</color>
+    <color name="day_text_primary">#082C3B</color>
     <color name="day_text_secondary">#475569</color>
     <color name="day_border">#E2E8F0</color>
 
     <!-- Night Vision Tokens -->
-    <color name="night_canvas">#060B14</color>
-    <color name="night_surface">#0C1523</color>
-    <color name="night_primary">#818CF8</color>
-    <color name="night_accent">#A78BFA</color>
+    <color name="night_canvas">#04151D</color>
+    <color name="night_surface">#09222E</color>
+    <color name="night_primary">#10B981</color>
+    <color name="night_accent">#F97316</color>
     <color name="night_text_primary">#F8FAFC</color>
     <color name="night_text_secondary">#94A3B8</color>
     <color name="night_border">#1AFFFFFF</color>
@@ -23,4 +23,5 @@
     <color name="verified_emerald">#10B981</color>
     <color name="error_red">#EF4444</color>
     <color name="warning_orange">#F97316</color>
+    <color name="ic_launcher_background">#082C3B</color>
 </resources>

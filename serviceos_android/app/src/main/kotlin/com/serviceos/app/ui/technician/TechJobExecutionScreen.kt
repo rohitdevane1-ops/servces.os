@@ -1,9 +1,12 @@
 package com.serviceos.app.ui.technician
 
+import android.net.Uri
 import android.graphics.Bitmap
 import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Color as AndroidColor
 import android.graphics.Paint
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -26,6 +29,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -33,51 +37,50 @@ import com.serviceos.app.core.theme.LocalExtraColors
 import com.serviceos.app.data.model.BookingStatus
 import com.serviceos.app.data.network.ApiClient
 import com.serviceos.app.data.repository.BookingRepository
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.util.Locale
 
-private fun encodeProofPng(label: String): ByteArray {
-    val bmp = Bitmap.createBitmap(640, 360, Bitmap.Config.ARGB_8888)
-    val canvas = AndroidCanvas(bmp)
-    canvas.drawColor(AndroidColor.rgb(248, 250, 252))
-    val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = AndroidColor.rgb(30, 41, 59)
-        textSize = 26f
-        isFakeBoldText = true
-    }
-    canvas.drawText("ServiceOS Field Proof", 32f, 70f, paint)
-    paint.textSize = 20f
-    paint.isFakeBoldText = false
-    canvas.drawText(label, 32f, 120f, paint)
-    canvas.drawText("Captured UTC: ${java.time.Instant.now()}", 32f, 165f, paint)
-    val out = ByteArrayOutputStream()
-    bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
-    return out.toByteArray()
-}
-
-private fun encodeSignaturePng(strokes: List<List<Offset>>): ByteArray {
+private suspend fun encodeSignaturePng(strokes: List<List<Offset>>): ByteArray = withContext(Dispatchers.Default) {
     val bmp = Bitmap.createBitmap(640, 240, Bitmap.Config.ARGB_8888)
-    val canvas = AndroidCanvas(bmp)
-    canvas.drawColor(AndroidColor.WHITE)
-    val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = AndroidColor.rgb(79, 70, 229)
-        strokeWidth = 5f
-        style = Paint.Style.STROKE
-        strokeCap = Paint.Cap.ROUND
-        strokeJoin = Paint.Join.ROUND
-    }
-    strokes.forEach { pts ->
-        if (pts.size >= 2) {
-            for (i in 0 until pts.size - 1) {
-                canvas.drawLine(pts[i].x, pts[i].y, pts[i + 1].x, pts[i + 1].y, paint)
+    try {
+        val canvas = AndroidCanvas(bmp)
+        canvas.drawColor(AndroidColor.WHITE)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = AndroidColor.rgb(8, 44, 59)
+            strokeWidth = 5f
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        val allPts = strokes.flatten()
+        val maxX = (allPts.maxOfOrNull { it.x } ?: 640f).coerceAtLeast(1f)
+        val maxY = (allPts.maxOfOrNull { it.y } ?: 240f).coerceAtLeast(1f)
+        val scaleX = if (maxX > 620f) 600f / maxX else 1f
+        val scaleY = if (maxY > 220f) 200f / maxY else 1f
+        val scale = minOf(scaleX, scaleY)
+        strokes.forEach { pts ->
+            if (pts.size >= 2) {
+                for (i in 0 until pts.size - 1) {
+                    canvas.drawLine(
+                        pts[i].x * scale + 12f,
+                        pts[i].y * scale + 12f,
+                        pts[i + 1].x * scale + 12f,
+                        pts[i + 1].y * scale + 12f,
+                        paint
+                    )
+                }
             }
         }
+        val out = ByteArrayOutputStream()
+        bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+        out.toByteArray()
+    } finally {
+        bmp.recycle()
     }
-    val out = ByteArrayOutputStream()
-    bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
-    return out.toByteArray()
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -89,6 +92,7 @@ fun TechJobExecutionScreen(
     onJobCompleted: () -> Unit = {},
     onOpenChat: () -> Unit = {}
 ) {
+    val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     val activeBooking = BookingRepository.activeBooking
     val bookingId = activeBooking?.id ?: workOrderNumber
@@ -101,6 +105,9 @@ fun TechJobExecutionScreen(
     var workNotes by remember { mutableStateOf("") }
     var beforePhoto1Url by remember { mutableStateOf<String?>(null) }
     var beforePhoto2Url by remember { mutableStateOf<String?>(null) }
+    var afterPhoto1Url by remember { mutableStateOf<String?>(null) }
+    var afterPhoto2Url by remember { mutableStateOf<String?>(null) }
+    var pendingSlot by remember { mutableStateOf<Int?>(null) }
     var uploadingSlot by remember { mutableStateOf<Int?>(null) }
     var elapsedSeconds by remember { mutableStateOf(0) }
     val signatureStrokes = remember { mutableStateListOf<List<Offset>>() }
@@ -109,6 +116,57 @@ fun TechJobExecutionScreen(
     var statusMsg by remember { mutableStateOf<String?>(null) }
     var isErrorMsg by remember { mutableStateOf(false) }
     val extraColors = LocalExtraColors.current
+
+    val photoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri: Uri? ->
+        val slot = pendingSlot ?: return@rememberLauncherForActivityResult
+        if (uri == null) return@rememberLauncherForActivityResult
+        uploadingSlot = slot
+        statusMsg = null
+        isErrorMsg = false
+        coroutineScope.launch {
+            try {
+                val bytes = withContext(Dispatchers.IO) {
+                    context.contentResolver.openInputStream(uri)?.use { stream ->
+                        val maxBytes = 5 * 1024 * 1024
+                        val out = ByteArrayOutputStream()
+                        val buf = ByteArray(16 * 1024)
+                        var total = 0
+                        while (true) {
+                            val read = stream.read(buf)
+                            if (read == -1) break
+                            total += read
+                            if (total > maxBytes) throw IllegalStateException("Photo exceeds 5 MB upload limit.")
+                            out.write(buf, 0, read)
+                        }
+                        out.toByteArray()
+                    }
+                } ?: throw IllegalStateException("Could not read selected image.")
+                val mime = context.contentResolver.getType(uri) ?: "image/jpeg"
+                val ext = if (mime.contains("png")) "png" else "jpg"
+                val res = ApiClient.uploadProofImage(bytes, "proof_slot_${slot}_${System.currentTimeMillis()}.$ext", mime)
+                res.onSuccess { url ->
+                    when (slot) {
+                        1 -> beforePhoto1Url = url
+                        2 -> beforePhoto2Url = url
+                        3 -> afterPhoto1Url = url
+                        4 -> afterPhoto2Url = url
+                    }
+                    statusMsg = "Proof Photo #$slot uploaded cleanly."
+                    isErrorMsg = false
+                }.onFailure { err ->
+                    statusMsg = err.message ?: "Photo upload failed. Retry with active network."
+                    isErrorMsg = true
+                }
+            } catch (e: Exception) {
+                statusMsg = e.message ?: "Unable to read photo."
+                isErrorMsg = true
+            } finally {
+                uploadingSlot = null
+            }
+        }
+    }
 
     LaunchedEffect(stage) {
         while (stage == 3) {
@@ -126,22 +184,8 @@ fun TechJobExecutionScreen(
 
     fun captureAndUploadSlot(slot: Int) {
         if (uploadingSlot != null) return
-        uploadingSlot = slot
-        statusMsg = null
-        isErrorMsg = false
-        coroutineScope.launch {
-            val bytes = encodeProofPng("Pre-Service Photo #$slot • WorkOrder $workOrderNumber")
-            val res = ApiClient.uploadProofImage(bytes, "before_slot_$slot.png", "image/png")
-            uploadingSlot = null
-            res.onSuccess { url ->
-                if (slot == 1) beforePhoto1Url = url else beforePhoto2Url = url
-                statusMsg = "Before Photo $slot uploaded cleanly."
-                isErrorMsg = false
-            }.onFailure { err ->
-                statusMsg = err.message ?: "Photo upload failed. Retry with active network."
-                isErrorMsg = true
-            }
-        }
+        pendingSlot = slot
+        photoPicker.launch("image/*")
     }
 
     fun handleNextStage() {
@@ -197,33 +241,26 @@ fun TechJobExecutionScreen(
                     isErrorMsg = true
                     return
                 }
+                val resolvedAfter = listOfNotNull(afterPhoto1Url, afterPhoto2Url)
+                    .ifEmpty { listOfNotNull(beforePhoto1Url, beforePhoto2Url) }
+                if (resolvedAfter.isEmpty()) {
+                    statusMsg = "Upload at least 1 completion photo proof before submitting."
+                    isErrorMsg = true
+                    return
+                }
                 isSubmitting = true
                 coroutineScope.launch {
-                    val afterRes1 = ApiClient.uploadProofImage(
-                        encodeProofPng("After-Service Completion #1 • WorkOrder $workOrderNumber"),
-                        "after_1.png",
-                        "image/png"
-                    )
-                    val afterRes2 = ApiClient.uploadProofImage(
-                        encodeProofPng("After-Service Completion #2 • WorkOrder $workOrderNumber"),
-                        "after_2.png",
-                        "image/png"
-                    )
+                    val sigBytes = encodeSignaturePng(signatureStrokes.toList())
                     val sigRes = ApiClient.uploadProofImage(
-                        encodeSignaturePng(signatureStrokes.toList()),
+                        sigBytes,
                         "customer_signature.png",
                         "image/png"
                     )
 
-                    val after1 = afterRes1.getOrNull()
-                    val after2 = afterRes2.getOrNull()
                     val sigUrl = sigRes.getOrNull()
-                    if (after1.isNullOrBlank() || after2.isNullOrBlank() || sigUrl.isNullOrBlank()) {
+                    if (sigUrl.isNullOrBlank()) {
                         isSubmitting = false
-                        statusMsg = afterRes1.exceptionOrNull()?.message
-                            ?: afterRes2.exceptionOrNull()?.message
-                            ?: sigRes.exceptionOrNull()?.message
-                            ?: "Proof/signature upload failed."
+                        statusMsg = sigRes.exceptionOrNull()?.message ?: "Signature upload failed."
                         isErrorMsg = true
                         return@launch
                     }
@@ -231,7 +268,7 @@ fun TechJobExecutionScreen(
                     val completeRes = ApiClient.completeWorkOrder(
                         bookingId = bookingId,
                         beforePhotos = listOfNotNull(beforePhoto1Url, beforePhoto2Url),
-                        afterPhotos = listOf(after1, after2),
+                        afterPhotos = resolvedAfter,
                         customerSignatureUrl = sigUrl,
                         workSummaryNotes = workNotes.ifBlank { "Completed on-site via Technician Android App" }
                     )
@@ -524,6 +561,23 @@ fun TechJobExecutionScreen(
                         }
                     }
 
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(
+                            onClick = { captureAndUploadSlot(3) },
+                            enabled = uploadingSlot == null,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(if (afterPhoto1Url != null) "After #1 ✓" else "Add After Photo 1")
+                        }
+                        OutlinedButton(
+                            onClick = { captureAndUploadSlot(4) },
+                            enabled = uploadingSlot == null,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(if (afterPhoto2Url != null) "After #2 ✓" else "Add After Photo 2")
+                        }
+                    }
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -581,7 +635,7 @@ fun TechJobExecutionScreen(
                                     }
                                     drawPath(
                                         path = path,
-                                        color = Color(0xFF4F46E5),
+                                        color = Color(0xFF082C3B),
                                         style = Stroke(width = 6f, cap = StrokeCap.Round, join = StrokeJoin.Round)
                                     )
                                 }

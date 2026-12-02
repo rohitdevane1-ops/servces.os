@@ -1,5 +1,6 @@
 package com.serviceos.app.ui.common
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -7,7 +8,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material3.*
-import androidx.compose.runtime.Composable
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -16,68 +17,75 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.serviceos.app.core.theme.LocalExtraColors
+import com.serviceos.app.ui.components.NavyEmeraldHeader
+import com.serviceos.app.ui.components.SoPrimaryButton
 
+/** Page 3 — Role Gateway (Solid UI Surfaces) */
 @Composable
 fun RoleGatewayScreen(
     onSelectCustomer: () -> Unit = {},
     onSelectTechnician: () -> Unit = {}
 ) {
-    val extraColors = LocalExtraColors.current
+    val extra = LocalExtraColors.current
+    var selectedRole by remember { mutableStateOf("CUSTOMER") }
 
     Scaffold(
+        topBar = {
+            NavyEmeraldHeader(
+                title = "Choose Your Role",
+                subtitle = "ServicePro OS • Customer & Technician Experiences"
+            )
+        },
         containerColor = MaterialTheme.colorScheme.background
     ) { padding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .padding(24.dp),
+                .padding(20.dp),
             verticalArrangement = Arrangement.SpaceBetween
         ) {
-            Column {
-                Spacer(modifier = Modifier.height(20.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 Text(
-                    text = "Select Experience",
-                    style = MaterialTheme.typography.headlineLarge.copy(fontWeight = FontWeight.Black)
-                )
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                    text = "ServiceOS connects homeowners with certified trade professionals.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+                    text = "Continue as:",
+                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Black)
                 )
 
-                Spacer(modifier = Modifier.height(32.dp))
-
-                // Role 1: Customer Card
                 RoleCard(
-                    title = "I Need Home Services",
-                    subtitle = "Book 340 services across 17 categories with 30-day warranty and live GPS radar dispatch.",
-                    badge = "HOMEOWNER APP",
+                    title = "Customer",
+                    subtitle = "Book verified home services, track technicians live, manage addresses & invoices.",
+                    badge = "HOMEOWNER EXPERIENCE",
                     icon = Icons.Default.Home,
                     accentColor = MaterialTheme.colorScheme.primary,
-                    onClick = onSelectCustomer
+                    selected = selectedRole == "CUSTOMER",
+                    onClick = { selectedRole = "CUSTOMER" }
                 )
 
-                Spacer(modifier = Modifier.height(18.dp))
-
-                // Role 2: Technician Card
                 RoleCard(
-                    title = "I Am a Service Professional",
-                    subtitle = "Receive 60-second broadcast dispatches, turn-by-turn GPS, and 85% net direct deposit payouts.",
-                    badge = "PRO PARTNER NETWORK",
+                    title = "Technician",
+                    subtitle = "Accept nearby 60-second job dispatches, navigate to sites, upload proof & track earnings.",
+                    badge = "SERVICE PROFESSIONAL",
                     icon = Icons.Default.Build,
-                    accentColor = extraColors.verified,
-                    onClick = onSelectTechnician
+                    accentColor = extra.alertOrange,
+                    selected = selectedRole == "TECHNICIAN",
+                    onClick = { selectedRole = "TECHNICIAN" }
                 )
             }
 
-            Text(
-                text = "Admin operations are conducted exclusively via the ServiceOS Web Control Dashboard.",
-                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 11.sp),
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f),
-                modifier = Modifier.align(Alignment.CenterHorizontally)
-            )
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                SoPrimaryButton(
+                    text = "Continue as ${if (selectedRole == "CUSTOMER") "Customer" else "Technician"}  →",
+                    onClick = {
+                        if (selectedRole == "CUSTOMER") onSelectCustomer() else onSelectTechnician()
+                    }
+                )
+                Text(
+                    text = "Business administration & dispatch operations run via the Admin Web Control Portal.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = extra.textSecondary,
+                    modifier = Modifier.align(Alignment.CenterHorizontally)
+                )
+            }
         }
     }
 }
@@ -89,62 +97,44 @@ private fun RoleCard(
     badge: String,
     icon: ImageVector,
     accentColor: Color,
+    selected: Boolean,
     onClick: () -> Unit
 ) {
+    val extra = LocalExtraColors.current
     Surface(
         color = MaterialTheme.colorScheme.surface,
         shape = RoundedCornerShape(20.dp),
-        shadowElevation = 2.dp,
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable { onClick() }
+        shadowElevation = if (selected) 4.dp else 1.dp,
+        border = BorderStroke(if (selected) 2.dp else 1.dp, if (selected) accentColor else extra.border),
+        modifier = Modifier.fillMaxWidth().clickable { onClick() }
     ) {
-        Column(modifier = Modifier.padding(20.dp)) {
+        Row(
+            modifier = Modifier.padding(18.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
             Surface(
-                color = accentColor.copy(alpha = 0.12f),
-                shape = RoundedCornerShape(8.dp)
+                color = accentColor.copy(alpha = 0.14f),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.size(54.dp)
             ) {
-                Text(
-                    text = badge,
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        fontWeight = FontWeight.ExtraBold,
-                        color = accentColor,
-                        letterSpacing = 0.8.sp
-                    ),
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                )
-            }
-
-            Spacer(modifier = Modifier.height(12.dp))
-
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Surface(
-                    color = accentColor.copy(alpha = 0.15f),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.size(44.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(imageVector = icon, contentDescription = null, tint = accentColor)
-                    }
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(icon, contentDescription = null, tint = accentColor, modifier = Modifier.size(28.dp))
                 }
-                Spacer(modifier = Modifier.width(12.dp))
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleLarge.copy(
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 17.sp
-                    ),
-                    color = MaterialTheme.colorScheme.onSurface
-                )
             }
-
-            Spacer(modifier = Modifier.height(10.dp))
-
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
-                lineHeight = 18.sp
+            Spacer(modifier = Modifier.width(14.dp))
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    badge,
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.ExtraBold, letterSpacing = 0.8.sp),
+                    color = accentColor
+                )
+                Text(title, style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Black))
+                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = extra.textSecondary)
+            }
+            RadioButton(
+                selected = selected,
+                onClick = onClick,
+                colors = RadioButtonDefaults.colors(selectedColor = accentColor)
             )
         }
     }

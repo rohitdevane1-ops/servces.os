@@ -38,18 +38,46 @@ object BookingRepository {
     @Synchronized
     fun init(context: Context) {
         if (prefs == null) {
-            val masterKey = MasterKey.Builder(context.applicationContext)
-                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-                .build()
-            prefs = EncryptedSharedPreferences.create(
-                context.applicationContext,
-                PREFS_NAME,
-                masterKey,
-                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
-            )
+            val appCtx = context.applicationContext
+            prefs = try {
+                val masterKey = MasterKey.Builder(appCtx)
+                    .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                    .build()
+                EncryptedSharedPreferences.create(
+                    appCtx,
+                    PREFS_NAME,
+                    masterKey,
+                    EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                    EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+                )
+            } catch (_: Exception) {
+                appCtx.deleteSharedPreferences(PREFS_NAME)
+                val masterKey = MasterKey.Builder(appCtx)
+                    .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                    .build()
+                EncryptedSharedPreferences.create(
+                    appCtx,
+                    PREFS_NAME,
+                    masterKey,
+                    EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                    EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+                )
+            }
             loadFromPreferences()
         }
+    }
+
+    @Synchronized
+    fun clear() {
+        _bookings.value = emptyList()
+        _selectedBooking.value = null
+        prefs?.edit()?.clear()?.apply()
+    }
+
+    private fun JSONObject.optSafeString(key: String, fallback: String = ""): String {
+        if (isNull(key)) return fallback
+        val v = optString(key, fallback)
+        return if (v == "null" || v.isBlank()) fallback else v
     }
 
     fun parseServerBookingsJson(arr: JSONArray): List<Booking> {
@@ -62,35 +90,54 @@ object BookingRepository {
     }
 
     fun parseServerBookingObject(row: JSONObject): Booking {
-        val quotedCents = row.optString("quotedPriceCents")
-            .ifBlank { row.optString("quoted_price_cents", "0") }
-            .toDoubleOrNull() ?: row.optDouble("quotedPriceCents", 0.0)
-        val finalCents = row.optString("finalPriceCents")
-            .ifBlank { row.optString("final_price_cents", "0") }
-            .toDoubleOrNull() ?: quotedCents
+        val quotedCents = row.optSafeString("base_price_cents")
+            .ifBlank { row.optSafeString("quotedPriceCents") }
+            .ifBlank { row.optSafeString("quoted_price_cents", "0") }
+            .toDoubleOrNull()
+            ?: row.optDouble("base_price_cents", row.optDouble("quotedPriceCents", 0.0))
+        val finalCents = row.optSafeString("total_amount_cents")
+            .ifBlank { row.optSafeString("finalPriceCents") }
+            .ifBlank { row.optSafeString("final_price_cents", "0") }
+            .toDoubleOrNull()
+            ?: row.optDouble("total_amount_cents", quotedCents)
 
         val baseAmount = if (quotedCents > 0.0) quotedCents / 100.0 else row.optDouble("baseAmount", 0.0)
-        val totalAmount = if (finalCents > 0.0) finalCents / 100.0 else baseAmount
-        val taxAmount = (totalAmount - baseAmount).coerceAtLeast(0.0)
-        val statusRaw = row.optString("status", "REQUESTED").uppercase()
+        val totalAmount = if (finalCents > 0.0) finalCents / 100.0 else row.optDouble("totalAmount", baseAmount)
+        val taxAmount = if (row.has("taxAmount")) {
+            row.optDouble("taxAmount", 0.0)
+        } else {
+            (totalAmount - baseAmount).coerceAtLeast(0.0)
+        }
+        val statusRaw = row.optSafeString("status", "REQUESTED").uppercase()
         val parsedStatus = runCatching { BookingStatus.valueOf(statusRaw) }.getOrDefault(BookingStatus.REQUESTED)
 
         return Booking(
-            id = row.optString("id", row.optString("bookingId", "")),
-            reference = row.optString("bookingReference", row.optString("booking_reference", "")),
-            serviceTitle = row.optString("serviceName", row.optString("serviceTitle", "Service Order")),
-            categoryName = row.optString("categoryName", "Home Service"),
-            technicianName = row.optString("providerName", row.optString("technicianName", "Awaiting Pro")),
-            technicianAvatar = "",
-            technicianRating = row.optDouble("providerRating", 0.0),
-            customerAddress = row.optString("addressText", row.optString("customerAddress", "")),
-            scheduledTime = row.optString("scheduledStart", row.optString("scheduledTime", "Scheduled")),
+            id = row.optSafeString("id").ifBlank { row.optSafeString("bookingId", "") },
+            reference = row.optSafeString("booking_reference").ifBlank { row.optSafeString("bookingReference", "") },
+            serviceTitle = row.optSafeString("service_name")
+                .ifBlank { row.optSafeString("serviceName") }
+                .ifBlank { row.optSafeString("serviceTitle", "Service Order") },
+            categoryName = row.optSafeString("category_name")
+                .ifBlank { row.optSafeString("categoryName", "Home Service") },
+            technicianName = row.optSafeString("technician_name")
+                .ifBlank { row.optSafeString("providerName") }
+                .ifBlank { row.optSafeString("technicianName", "Awaiting Pro") },
+            technicianAvatar = row.optSafeString("technicianAvatar", ""),
+            technicianRating = row.optDouble("technicianRating", row.optDouble("providerRating", 0.0)),
+            customerAddress = row.optSafeString("customer_address")
+                .ifBlank { row.optSafeString("addressText") }
+                .ifBlank { row.optSafeString("customerAddress", "") },
+            scheduledTime = row.optSafeString("scheduled_start")
+                .ifBlank { row.optSafeString("scheduledStart") }
+                .ifBlank { row.optSafeString("scheduledTime", "Scheduled") },
             baseAmount = baseAmount,
             extraPartsAmount = row.optDouble("extraPartsAmount", 0.0),
             taxAmount = taxAmount,
             totalAmount = totalAmount,
             status = parsedStatus,
-            safetyPin = row.optString("customerSafetyPin", row.optString("safetyPin", ""))
+            safetyPin = row.optSafeString("customer_safety_pin")
+                .ifBlank { row.optSafeString("customerSafetyPin") }
+                .ifBlank { row.optSafeString("safetyPin", "") }
         )
     }
 

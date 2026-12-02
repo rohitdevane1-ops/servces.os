@@ -42,7 +42,8 @@ fun BookingWizardScreen(
     var isSubmitting by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
-    val subtotal = baseLabor + dispatchFee
+    val effectiveDispatchFee = if (isEmergency && dispatchFee == 20.0) 49.0 else dispatchFee
+    val subtotal = baseLabor + effectiveDispatchFee
     val taxAmount = subtotal * (ApiClient.vatPercent / 100.0)
     val totalEscrow = subtotal + taxAmount
 

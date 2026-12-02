@@ -70,10 +70,18 @@ fun WorkOrderCompletionScreen(
                                 val bid = activeBooking?.id ?: ""
                                 if (bid.isNotBlank()) {
                                     ApiClient.submitReview(bid, rating, "Customer sign-off via Android app")
-                                    BookingRepository.updateStatus(bid, BookingStatus.COMPLETED)
+                                        .onSuccess {
+                                            isSubmitting = false
+                                            onFinish()
+                                        }
+                                        .onFailure {
+                                            isSubmitting = false
+                                            onFinish()
+                                        }
+                                } else {
+                                    isSubmitting = false
+                                    onFinish()
                                 }
-                                isSubmitting = false
-                                onFinish()
                             }
                         },
                         colors = ButtonDefaults.buttonColors(

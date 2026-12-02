@@ -16,6 +16,7 @@ import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 
 object ApiClient {
     private const val PREFS_NAME = "serviceos_secure_prefs"
@@ -34,11 +35,11 @@ object ApiClient {
         private set
 
     @Volatile
-    var currencyCode: String = "AED"
+    var currencyCode: String = "USD"
         private set
 
     @Volatile
-    var currencySymbol: String = "AED "
+    var currencySymbol: String = "$"
         private set
 
     @Volatile
@@ -46,7 +47,7 @@ object ApiClient {
         private set
 
     @Volatile
-    var taxName: String = "VAT"
+    var taxName: String = "Tax"
         private set
 
     @Volatile
@@ -58,12 +59,22 @@ object ApiClient {
         private set
 
     @Volatile
-    var defaultMapLat: Double = 25.2048
+    var defaultMapLat: Double = 30.2672
         private set
 
     @Volatile
-    var defaultMapLng: Double = 55.2708
+    var defaultMapLng: Double = -97.7431
         private set
+
+    @Volatile
+    var googleClientId: String = BuildConfig.GOOGLE_WEB_CLIENT_ID
+        private set
+
+    @Volatile
+    var appleClientId: String = BuildConfig.APPLE_CLIENT_ID
+        private set
+
+    fun getBaseUrl(): String = baseUrl
 
     fun formatCurrency(amount: Double): String {
         val safe = if (amount.isFinite()) amount else 0.0
@@ -77,16 +88,31 @@ object ApiClient {
     @Synchronized
     fun init(context: Context, customBaseUrl: String? = null, customTenantId: String? = null) {
         if (prefs == null) {
-            val masterKey = MasterKey.Builder(context.applicationContext)
-                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-                .build()
-            prefs = EncryptedSharedPreferences.create(
-                context.applicationContext,
-                PREFS_NAME,
-                masterKey,
-                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
-            )
+            val appCtx = context.applicationContext
+            prefs = try {
+                val masterKey = MasterKey.Builder(appCtx)
+                    .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                    .build()
+                EncryptedSharedPreferences.create(
+                    appCtx,
+                    PREFS_NAME,
+                    masterKey,
+                    EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                    EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+                )
+            } catch (_: Exception) {
+                appCtx.deleteSharedPreferences(PREFS_NAME)
+                val masterKey = MasterKey.Builder(appCtx)
+                    .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                    .build()
+                EncryptedSharedPreferences.create(
+                    appCtx,
+                    PREFS_NAME,
+                    masterKey,
+                    EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                    EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+                )
+            }
         }
         if (!customBaseUrl.isNullOrBlank()) {
             baseUrl = customBaseUrl.trimEnd('/')
@@ -168,6 +194,7 @@ object ApiClient {
         var connection: HttpURLConnection? = null
         try {
             val url = URL("$baseUrl$endpoint")
+            val usedAccessToken = getAccessToken()
             connection = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = method
                 connectTimeout = 15000
@@ -180,9 +207,8 @@ object ApiClient {
                     setRequestProperty("x-tenant-id", currentTenantId)
                 }
 
-                val token = getAccessToken()
-                if (!token.isNullOrBlank()) {
-                    setRequestProperty("Authorization", "Bearer $token")
+                if (!usedAccessToken.isNullOrBlank()) {
+                    setRequestProperty("Authorization", "Bearer $usedAccessToken")
                 }
 
                 if (bodyJson != null && (method == "POST" || method == "PUT" || method == "PATCH")) {
@@ -195,9 +221,24 @@ object ApiClient {
             val statusCode = connection.responseCode
 
             // Single-flight 401 token refresh handling
-            if (allowRetry && statusCode == 401 && endpoint != "/auth/login" && endpoint != "/auth/refresh" && endpoint != "/auth/demo-login") {
+            val noRefreshPaths = setOf(
+                "/auth/login",
+                "/auth/refresh",
+                "/auth/demo-login",
+                "/auth/register",
+                "/auth/mfa/verify",
+                "/auth/mfa/recovery",
+                "/auth/oauth/google",
+                "/auth/oauth/apple"
+            )
+            if (allowRetry && statusCode == 401 && endpoint !in noRefreshPaths) {
                 val refreshed = refreshMutex.withLock {
-                    refreshToken().isSuccess
+                    val current = getAccessToken()
+                    if (!current.isNullOrBlank() && current != usedAccessToken) {
+                        true
+                    } else {
+                        refreshToken().isSuccess
+                    }
                 }
                 if (refreshed) {
                     return@withContext executeRequest(endpoint, method, bodyJson, allowRetry = false)
@@ -267,11 +308,11 @@ object ApiClient {
                 isDemoMode = data.optBoolean("demoMode", false)
                 val tenant = data.optJSONObject("tenant")
                 currencyCode = tenant?.optString("currencyCode")
-                    ?.ifBlank { data.optString("defaultCurrency", "AED") } ?: "AED"
+                    ?.ifBlank { data.optString("defaultCurrency", "USD") } ?: "USD"
                 currencySymbol = tenant?.optString("currencySymbol")
-                    ?.ifBlank { "$currencyCode " } ?: "$currencyCode "
+                    ?.ifBlank { "$" } ?: "$"
                 taxName = tenant?.optString("taxName")
-                    ?.ifBlank { data.optString("defaultTaxName", "VAT") } ?: "VAT"
+                    ?.ifBlank { data.optString("defaultTaxName", "Tax") } ?: "Tax"
                 val tenantVat = tenant?.optDouble("vatPercent", Double.NaN)
                 vatPercent = if (tenantVat != null && !tenantVat.isNaN()) {
                     tenantVat
@@ -284,6 +325,11 @@ object ApiClient {
                 if (lat != null && !lat.isNaN()) defaultMapLat = lat
                 val lng = tenant?.optDouble("defaultMapLng", Double.NaN)
                 if (lng != null && !lng.isNaN()) defaultMapLng = lng
+                val oauth = data.optJSONObject("oauth")
+                val remoteGoogle = oauth?.optString("googleClientId")?.takeIf { it.isNotBlank() && it != "null" }
+                if (remoteGoogle != null) googleClientId = remoteGoogle
+                val remoteApple = oauth?.optString("appleClientId")?.takeIf { it.isNotBlank() && it != "null" }
+                if (remoteApple != null) appleClientId = remoteApple
             }
         }
         return result
@@ -293,13 +339,13 @@ object ApiClient {
     // AUTHENTICATION OPERATIONS
     // =========================================================================
     suspend fun register(
-        email: String,
+        email: String? = null,
         password: String,
         fullName: String,
         phone: String? = null
     ): Result<JSONObject> {
         val body = JSONObject().apply {
-            put("email", email)
+            if (!email.isNullOrBlank()) put("email", email)
             put("password", password)
             put("fullName", fullName)
             if (!phone.isNullOrBlank()) put("phone", phone)
@@ -311,12 +357,35 @@ object ApiClient {
         return result
     }
 
-    suspend fun login(email: String, password: String): Result<JSONObject> {
+    suspend fun login(identifier: String, password: String): Result<JSONObject> {
+        val trimmed = identifier.trim()
         val body = JSONObject().apply {
-            put("email", email)
+            put("identifier", trimmed)
+            if (trimmed.contains("@")) put("email", trimmed)
             put("password", password)
         }
         val result = executeRequest("/auth/login", "POST", body)
+        result.onSuccess { res ->
+            extractAndPersistTokens(res.optJSONObject("data"))
+        }
+        return result
+    }
+
+    suspend fun loginWithGoogle(idToken: String): Result<JSONObject> {
+        val body = JSONObject().apply { put("idToken", idToken) }
+        val result = executeRequest("/auth/oauth/google", "POST", body, allowRetry = false)
+        result.onSuccess { res ->
+            extractAndPersistTokens(res.optJSONObject("data"))
+        }
+        return result
+    }
+
+    suspend fun loginWithApple(idToken: String, fullName: String? = null): Result<JSONObject> {
+        val body = JSONObject().apply {
+            put("idToken", idToken)
+            if (!fullName.isNullOrBlank()) put("fullName", fullName)
+        }
+        val result = executeRequest("/auth/oauth/apple", "POST", body, allowRetry = false)
         result.onSuccess { res ->
             extractAndPersistTokens(res.optJSONObject("data"))
         }
@@ -388,13 +457,21 @@ object ApiClient {
     }
 
     suspend fun fetchServices(categoryId: String? = null): Result<JSONArray> {
-        val endpoint = if (!categoryId.isNullOrBlank()) "/services?categoryId=$categoryId" else "/services"
+        val endpoint = if (!categoryId.isNullOrBlank()) {
+            "/services?categoryId=${URLEncoder.encode(categoryId, "UTF-8")}"
+        } else {
+            "/services"
+        }
         val result = executeRequest(endpoint, "GET")
         return result.map { it.optJSONArray("data") ?: JSONArray() }
     }
 
     suspend fun fetchBookings(status: String? = null): Result<JSONArray> {
-        val endpoint = if (!status.isNullOrBlank()) "/bookings?status=$status" else "/bookings"
+        val endpoint = if (!status.isNullOrBlank()) {
+            "/bookings?status=${URLEncoder.encode(status, "UTF-8")}"
+        } else {
+            "/bookings"
+        }
         val result = executeRequest(endpoint, "GET")
         return result.map { it.optJSONArray("data") ?: JSONArray() }
     }
@@ -537,7 +614,11 @@ object ApiClient {
     }
 
     suspend fun fetchReviews(providerId: String? = null): Result<JSONArray> {
-        val endpoint = if (!providerId.isNullOrBlank()) "/support/reviews?providerId=$providerId" else "/support/reviews"
+        val endpoint = if (!providerId.isNullOrBlank()) {
+            "/support/reviews?providerId=${URLEncoder.encode(providerId, "UTF-8")}"
+        } else {
+            "/support/reviews"
+        }
         val result = executeRequest(endpoint, "GET")
         return result.map { it.optJSONArray("data") ?: JSONArray() }
     }
@@ -586,7 +667,11 @@ object ApiClient {
 
     suspend fun getBookingMessages(bookingId: String): Result<JSONArray> {
         val result = executeRequest("/bookings/$bookingId/messages", "GET")
-        return result.map { it.optJSONArray("data") ?: JSONArray() }
+        return result.map { root ->
+            root.optJSONObject("data")?.optJSONArray("messages")
+                ?: root.optJSONArray("data")
+                ?: JSONArray()
+        }
     }
 
     suspend fun sendBookingMessage(
@@ -594,11 +679,9 @@ object ApiClient {
         messageBody: String,
         attachmentUrls: List<String> = emptyList()
     ): Result<JSONObject> {
-        val urlsJson = JSONArray()
-        attachmentUrls.forEach { urlsJson.put(it) }
         val body = JSONObject().apply {
-            put("messageBody", messageBody)
-            if (attachmentUrls.isNotEmpty()) put("attachmentsUrls", urlsJson)
+            put("messageText", messageBody)
+            if (attachmentUrls.isNotEmpty()) put("attachmentUrl", attachmentUrls.first())
         }
         return executeRequest("/bookings/$bookingId/messages", "POST", body)
     }
@@ -650,6 +733,8 @@ object ApiClient {
     ): Result<String> = withContext(Dispatchers.IO) {
         var connection: HttpURLConnection? = null
         try {
+            val safeFilename = filename.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "proof.png" }
+            val usedAccessToken = getAccessToken()
             val boundary = "----ServiceOSBoundary${System.currentTimeMillis()}"
             val url = URL("$baseUrl/uploads")
             connection = (url.openConnection() as HttpURLConnection).apply {
@@ -665,14 +750,13 @@ object ApiClient {
                 if (!currentTenantId.isNullOrBlank()) {
                     setRequestProperty("x-tenant-id", currentTenantId)
                 }
-                val token = getAccessToken()
-                if (!token.isNullOrBlank()) {
-                    setRequestProperty("Authorization", "Bearer $token")
+                if (!usedAccessToken.isNullOrBlank()) {
+                    setRequestProperty("Authorization", "Bearer $usedAccessToken")
                 }
 
                 java.io.DataOutputStream(outputStream).use { dos ->
                     dos.writeBytes("--$boundary\r\n")
-                    dos.writeBytes("Content-Disposition: form-data; name=\"file\"; filename=\"$filename\"\r\n")
+                    dos.writeBytes("Content-Disposition: form-data; name=\"file\"; filename=\"$safeFilename\"\r\n")
                     dos.writeBytes("Content-Type: $mimeType\r\n\r\n")
                     dos.write(bytes)
                     dos.writeBytes("\r\n--$boundary--\r\n")
@@ -683,10 +767,15 @@ object ApiClient {
             val statusCode = connection.responseCode
             if (allowRetry && statusCode == 401) {
                 val refreshed = refreshMutex.withLock {
-                    refreshToken().isSuccess
+                    val current = getAccessToken()
+                    if (!current.isNullOrBlank() && current != usedAccessToken) {
+                        true
+                    } else {
+                        refreshToken().isSuccess
+                    }
                 }
                 if (refreshed) {
-                    return@withContext uploadProofImage(bytes, filename, mimeType, allowRetry = false)
+                    return@withContext uploadProofImage(bytes, safeFilename, mimeType, allowRetry = false)
                 } else {
                     clearTokens()
                 }
@@ -698,7 +787,11 @@ object ApiClient {
             } else {
                 "{}"
             }
-            val json = JSONObject(responseString.ifBlank { "{}" })
+            val json = try {
+                JSONObject(responseString.ifBlank { "{}" })
+            } catch (_: Exception) {
+                JSONObject().put("success", false).put("error", JSONObject().put("message", "HTTP $statusCode"))
+            }
             val uploadedUrl = json.optJSONObject("data")?.optString("url", "") ?: ""
             if (statusCode in 200..299 && json.optBoolean("success", true) && uploadedUrl.isNotBlank()) {
                 Result.success(uploadedUrl)
@@ -711,5 +804,42 @@ object ApiClient {
         } finally {
             connection?.disconnect()
         }
+    }
+
+    // ========================================================================
+    // Mobile 112-Screen Feature API Endpoints (/api/v1/mobile/*)
+    // ========================================================================
+    suspend fun mobileGet(path: String): Result<JSONObject> = executeRequest("/mobile$path", "GET")
+
+    suspend fun mobilePost(path: String, body: JSONObject = JSONObject()): Result<JSONObject> =
+        executeRequest("/mobile$path", "POST", body)
+
+    suspend fun mobilePut(path: String, body: JSONObject = JSONObject()): Result<JSONObject> =
+        executeRequest("/mobile$path", "PUT", body)
+
+    suspend fun mobileDelete(path: String): Result<JSONObject> =
+        executeRequest("/mobile$path", "DELETE")
+
+    suspend fun registerAccount(fullName: String, email: String, password: String, role: String = "CUSTOMER"): Result<JSONObject> {
+        val body = JSONObject().apply {
+            put("fullName", fullName)
+            put("email", email)
+            put("password", password)
+            put("role", role)
+        }
+        return executeRequest("/auth/register", "POST", body)
+    }
+
+    suspend fun forgotPassword(email: String): Result<JSONObject> {
+        val body = JSONObject().apply { put("email", email) }
+        return executeRequest("/auth/forgot-password", "POST", body)
+    }
+
+    suspend fun resetPassword(token: String, newPassword: String): Result<JSONObject> {
+        val body = JSONObject().apply {
+            put("token", token)
+            put("newPassword", newPassword)
+        }
+        return executeRequest("/auth/reset-password", "POST", body)
     }
 }

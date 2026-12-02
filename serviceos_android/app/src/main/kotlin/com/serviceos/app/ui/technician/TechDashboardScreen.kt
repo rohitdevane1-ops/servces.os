@@ -21,8 +21,13 @@ import com.serviceos.app.core.theme.LocalExtraColors
 import com.serviceos.app.data.model.BookingStatus
 import com.serviceos.app.data.network.ApiClient
 import com.serviceos.app.data.repository.BookingRepository
+import com.serviceos.app.ui.components.NavyEmeraldHeader
 import com.serviceos.app.ui.components.RadarPulseDot
 import com.serviceos.app.ui.components.RevealCard
+import com.serviceos.app.ui.components.SoListRow
+import com.serviceos.app.ui.components.SoSectionHeader
+import com.serviceos.app.ui.components.SoStatTile
+import com.serviceos.app.ui.components.TechBottomNavBar
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -32,7 +37,8 @@ fun TechDashboardScreen(
     onSimulateBroadcast: () -> Unit = {},
     onOpenWallet: () -> Unit = {},
     onOpenHistory: () -> Unit = {},
-    onOpenOnboarding: () -> Unit = {}
+    onOpenOnboarding: () -> Unit = {},
+    onOpenRoute: (String) -> Unit = {}
 ) {
     val coroutineScope = rememberCoroutineScope()
     val bookings by BookingRepository.bookingsFlow.collectAsState()
@@ -70,31 +76,29 @@ fun TechDashboardScreen(
 
     Scaffold(
         topBar = {
-            TopAppBar(
-                title = {
-                    Column {
-                        Text(
-                            text = "ServiceOS Pro Radar",
-                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
-                        )
-                        Text(
-                            text = "Verified Service Specialist",
-                            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 11.sp),
-                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
-                        )
-                    }
-                },
+            NavyEmeraldHeader(
+                title = "Pro Radar Dashboard",
+                subtitle = "Verified Service Specialist",
                 actions = {
                     IconButton(onClick = onThemeToggle) {
-                        Icon(Icons.Default.BrightnessMedium, contentDescription = "Toggle Theme")
+                        Icon(Icons.Default.BrightnessMedium, contentDescription = "Toggle Theme", tint = Color.White)
+                    }
+                    IconButton(onClick = { onOpenRoute("tech_notifications") }) {
+                        Icon(Icons.Default.Notifications, contentDescription = "Notifications", tint = Color.White)
                     }
                     IconButton(onClick = onOpenWallet) {
-                        Icon(Icons.Default.AccountBalanceWallet, contentDescription = "Wallet")
+                        Icon(Icons.Default.AccountBalanceWallet, contentDescription = "Wallet", tint = Color.White)
                     }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.surface
-                )
+                }
+            )
+        },
+        bottomBar = {
+            TechBottomNavBar(
+                selectedTab = 0,
+                onHome = {},
+                onJobs = { onOpenRoute("tech_jobs_upcoming") },
+                onEarnings = onOpenWallet,
+                onProfile = { onOpenRoute("tech_settings") }
             )
         },
         containerColor = MaterialTheme.colorScheme.background
@@ -297,6 +301,19 @@ fun TechDashboardScreen(
                     Spacer(modifier = Modifier.width(4.dp))
                     Text("Credentials")
                 }
+            }
+
+            SoSectionHeader("Pro Operations Suite")
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                SoStatTile("Upcoming", "${bookings.count { it.status != BookingStatus.COMPLETED && it.status != BookingStatus.CANCELLED }}", MaterialTheme.colorScheme.primary, Modifier.weight(1f), Icons.Default.Event)
+                SoStatTile("Broadcasts", "$pendingBroadcastCount", extraColors.alertOrange, Modifier.weight(1f), Icons.Default.FlashOn)
+            }
+            SoListRow(Icons.Default.WorkOutline, "My Jobs (Upcoming / Completed / Cancelled)", "Manage active & scheduled appointments", onClick = { onOpenRoute("tech_jobs_upcoming") })
+            SoListRow(Icons.Default.ToggleOn, "Availability & Leave Management", "Schedule hours, radius & time off", onClick = { onOpenRoute("tech_availability") })
+            SoListRow(Icons.Default.BarChart, "Weekly Report, Incentives & Leaderboard", "Performance metrics & bonus campaigns", accent = extraColors.alertOrange, onClick = { onOpenRoute("tech_weekly_report") })
+            SoListRow(Icons.Default.Badge, "Digital ID, Skills, Docs & Work Gallery", "Maintain public profile & verification", onClick = { onOpenRoute("tech_id_card") })
+            if (com.serviceos.app.BuildConfig.DEBUG) {
+                SoListRow(Icons.Default.Apps, "All 112 Mobile Screens Directory", "Explore every Customer, Pro & Info screen", onClick = { onOpenRoute("screen_directory") })
             }
         }
     }

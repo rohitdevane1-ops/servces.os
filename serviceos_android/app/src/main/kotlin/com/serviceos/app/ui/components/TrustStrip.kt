@@ -32,9 +32,9 @@ fun TrustStrip(onClick: () -> Unit = {}) {
             .background(
                 Brush.linearGradient(
                     colors = listOf(
-                        Color(0xFF0A332C),
-                        Color(0xFF0F4C42),
-                        Color(0xFF115E59)
+                        Color(0xFF082C3B),
+                        Color(0xFF0F3F52),
+                        Color(0xFF087B59)
                     )
                 )
             )

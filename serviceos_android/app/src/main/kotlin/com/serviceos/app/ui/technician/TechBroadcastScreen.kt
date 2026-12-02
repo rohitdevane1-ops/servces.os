@@ -46,7 +46,13 @@ fun TechBroadcastScreen(
     fun applyBroadcastPayload(item: JSONObject?) {
         broadcast = item
         if (item != null) {
-            val rem = item.optInt("remainingSeconds", item.optInt("ttlSeconds", 60))
+            val expStr = item.optString("expiresAt", "")
+            val parsedRem = runCatching {
+                if (expStr.isNotBlank() && expStr != "null") {
+                    java.time.Duration.between(java.time.Instant.now(), java.time.Instant.parse(expStr)).seconds.toInt()
+                } else -1
+            }.getOrDefault(-1)
+            val rem = if (parsedRem > 0) parsedRem else item.optInt("remainingSeconds", item.optInt("ttlSeconds", 60))
             countdownSeconds = if (rem > 0) rem else 60
         }
     }
@@ -89,7 +95,10 @@ fun TechBroadcastScreen(
         else it.optDouble("totalAuthorized", it.optDouble("escrowTotal", escrowTotal))
     } ?: escrowTotal
     val displayNetPayout = broadcast?.let {
-        val netCents = it.optDouble("netTechPayoutCents", it.optDouble("netPayoutCents", Double.NaN))
+        val offeredStr = it.optString("offeredPayoutCents", "").takeIf { s -> s.isNotBlank() && s != "null" }
+        val offered = offeredStr?.toDoubleOrNull() ?: Double.NaN
+        val netCents = if (!offered.isNaN() && offered > 0) offered
+            else it.optDouble("netTechPayoutCents", it.optDouble("netPayoutCents", Double.NaN))
         if (!netCents.isNaN() && netCents > 0) netCents / 100.0
         else {
             val direct = it.optDouble("netPayout", Double.NaN)
@@ -97,7 +106,13 @@ fun TechBroadcastScreen(
         }
     } ?: if (netPayout > 0.0) netPayout else displayEscrow * 0.85
     val displayDistance = broadcast?.let {
-        val addr = it.optString("customerAddress", it.optString("addressText", ""))
+        val line1 = it.optString("addressLine1", "").takeIf { s -> s.isNotBlank() && s != "null" } ?: ""
+        val city = it.optString("city", "").takeIf { s -> s.isNotBlank() && s != "null" } ?: ""
+        val stateStr = it.optString("state", "").takeIf { s -> s.isNotBlank() && s != "null" } ?: ""
+        val joined = listOf(line1, city, stateStr).filter { s -> s.isNotBlank() }.joinToString(", ")
+        val addr = joined.ifBlank {
+            it.optString("customerAddress", it.optString("addressText", "")).takeIf { s -> s.isNotBlank() && s != "null" } ?: ""
+        }
         val km = it.optDouble("distanceKm", Double.NaN)
         when {
             addr.isNotBlank() && !km.isNaN() -> "$addr (${String.format(java.util.Locale.US, "%.1f", km)} km)"

@@ -52,7 +52,22 @@ fun TechOnboardingScreen(
             isUploadingDoc = true
             errorMessage = null
             try {
-                val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                val bytes = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    context.contentResolver.openInputStream(uri)?.use { stream ->
+                        val maxBytes = 5 * 1024 * 1024
+                        val out = java.io.ByteArrayOutputStream()
+                        val buf = ByteArray(16 * 1024)
+                        var total = 0
+                        while (true) {
+                            val read = stream.read(buf)
+                            if (read == -1) break
+                            total += read
+                            if (total > maxBytes) throw IllegalStateException("File exceeds 5 MB upload limit.")
+                            out.write(buf, 0, read)
+                        }
+                        out.toByteArray()
+                    }
+                }
                 if (bytes == null || bytes.isEmpty()) {
                     errorMessage = "Could not read selected KYC document."
                 } else {

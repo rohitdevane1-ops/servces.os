@@ -24,6 +24,7 @@ fun CustomerProfileScreen(
     onBack: () -> Unit = {},
     onThemeToggle: () -> Unit = {},
     onOpenUtilities: () -> Unit = {},
+    onOpenRoute: (String) -> Unit = {},
     onLogout: () -> Unit = {}
 ) {
     val coroutineScope = rememberCoroutineScope()
@@ -126,31 +127,51 @@ fun CustomerProfileScreen(
 
             // Menu Items
             ProfileMenuItem(
-                icon = Icons.Default.LocationOn,
-                title = "Saved Addresses",
-                subtitle = if (savedAddresses.isEmpty()) "No service addresses recorded yet" else "${savedAddresses.size} service address(es) on bookings",
-                onClick = {
-                    activeDialogTitle = "Saved Service Addresses"
-                    activeDialogBody = if (savedAddresses.isEmpty()) {
-                        "Addresses you book with will automatically appear here from your confirmed orders."
-                    } else {
-                        savedAddresses.joinToString("\n• ", prefix = "• ")
-                    }
-                }
+                icon = Icons.Default.Edit,
+                title = "Edit Personal Details",
+                subtitle = "Update name, email & mobile number",
+                onClick = { onOpenRoute("customer_edit_profile") }
             )
             ProfileMenuItem(
-                icon = Icons.Default.CreditCard,
-                title = "Payment & Escrow Policy",
-                subtitle = "Stripe PaymentIntent escrow hold protection",
-                onClick = {
-                    activeDialogTitle = "Escrow Payment Protection"
-                    activeDialogBody = "Bookings authorize funds safely via Stripe PaymentIntent before dispatch. Capture and settlement run only after technician completion."
-                }
+                icon = Icons.Default.LocationOn,
+                title = "Manage Saved Addresses",
+                subtitle = if (savedAddresses.isEmpty()) "Add home or office locations" else "${savedAddresses.size} service address(es)",
+                onClick = { onOpenRoute("customer_manage_addresses") }
+            )
+            ProfileMenuItem(
+                icon = Icons.Default.AccountBalanceWallet,
+                title = "My Wallet & Transactions",
+                subtitle = "Available balance, credits & refunds",
+                onClick = { onOpenRoute("customer_wallet") }
+            )
+            ProfileMenuItem(
+                icon = Icons.Default.Favorite,
+                title = "Favourite Technicians",
+                subtitle = "Saved professionals for quick rebooking",
+                onClick = { onOpenRoute("customer_favourite_techs") }
+            )
+            ProfileMenuItem(
+                icon = Icons.Default.WorkspacePremium,
+                title = "AMC Maintenance Plans",
+                subtitle = "Annual service packages & savings",
+                onClick = { onOpenRoute("customer_amc_plans") }
+            )
+            ProfileMenuItem(
+                icon = Icons.Default.LocalOffer,
+                title = "Offers & Referrals",
+                subtitle = "Promo coupons & Refer & Earn rewards",
+                onClick = { onOpenRoute("customer_offers_list") }
+            )
+            ProfileMenuItem(
+                icon = Icons.Default.FamilyRestroom,
+                title = "Family Members & Emergency Contact",
+                subtitle = "Book for loved ones & safety contacts",
+                onClick = { onOpenRoute("customer_book_someone_else") }
             )
             ProfileMenuItem(
                 icon = Icons.Default.Notifications,
-                title = "Notifications & Diagnostics",
-                subtitle = "Alerts, sync queue & health diagnostics",
+                title = "Notifications & System Utilities",
+                subtitle = "Alerts, diagnostics & all 112 screens directory",
                 onClick = onOpenUtilities
             )
             ProfileMenuItem(

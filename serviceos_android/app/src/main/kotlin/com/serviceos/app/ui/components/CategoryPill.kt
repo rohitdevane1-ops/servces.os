@@ -49,11 +49,11 @@ private fun iconForCategory(name: String): ImageVector {
 }
 
 private val CategoryPastelPalette = listOf(
-    Color(0xFF0EA5E9),
-    Color(0xFF6366F1),
-    Color(0xFFF59E0B),
+    Color(0xFF087B59),
+    Color(0xFF082C3B),
+    Color(0xFFF97316),
     Color(0xFF10B981),
-    Color(0xFF7C3AED)
+    Color(0xFF0F3F52)
 )
 
 @Composable

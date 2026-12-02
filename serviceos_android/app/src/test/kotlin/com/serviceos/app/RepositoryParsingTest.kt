@@ -57,4 +57,48 @@ class RepositoryParsingTest {
         assertEquals("4821", booking.safetyPin)
         assertTrue(booking.totalAmount > booking.baseAmount)
     }
+
+    @Test
+    fun parseCanonicalFastifySnakeCase_servicesAndBookings() {
+        val svcArr = JSONArray().apply {
+            put(
+                JSONObject().apply {
+                    put("id", "svc-99")
+                    put("name", "Diagnostic AC Check")
+                    put("category_id", "cat-hvac")
+                    put("base_price_cents", "14900")
+                    put("estimated_duration_minutes", 90)
+                }
+            )
+        }
+        val services = ServiceRepository.parseServicesJson(svcArr)
+        assertEquals(1, services.size)
+        assertEquals(90, services[0].durationMinutes)
+        assertEquals(149.0, services[0].basePrice, 0.001)
+
+        val bookingRow = JSONObject().apply {
+            put("id", "b-909")
+            put("booking_reference", "SO-90900")
+            put("service_name", "Diagnostic AC Check")
+            put("category_name", "HVAC")
+            put("technician_name", "Jordan Ellis")
+            put("customer_address", "100 Congress Ave")
+            put("scheduled_start", "2026-12-03T10:00:00Z")
+            put("base_price_cents", "14900")
+            put("total_amount_cents", "15645")
+            put("status", "ASSIGNED")
+            put("customer_safety_pin", "7391")
+        }
+        val booking = BookingRepository.parseServerBookingObject(bookingRow)
+        assertEquals("b-909", booking.id)
+        assertEquals("SO-90900", booking.reference)
+        assertEquals("Diagnostic AC Check", booking.serviceTitle)
+        assertEquals("Jordan Ellis", booking.technicianName)
+        assertEquals("100 Congress Ave", booking.customerAddress)
+        assertEquals(149.0, booking.baseAmount, 0.001)
+        assertEquals(7.45, booking.taxAmount, 0.001)
+        assertEquals(156.45, booking.totalAmount, 0.001)
+        assertEquals(BookingStatus.ASSIGNED, booking.status)
+        assertEquals("7391", booking.safetyPin)
+    }
 }

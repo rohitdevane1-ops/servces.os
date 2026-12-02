@@ -64,7 +64,7 @@ fun InAppChatScreen(
                     messages.add(
                         ChatMessage(
                             id = m.optString("id", "$i"),
-                            text = m.optString("messageBody", m.optString("message_body", "")),
+                            text = m.optString("messageText", m.optString("messageBody", m.optString("message_body", ""))).let { if (it == "null") "" else it },
                             isMe = senderRole == myRole,
                             timestamp = m.optString("createdAt", "").take(16).replace("T", " ").ifBlank { "Synced" }
                         )
@@ -91,7 +91,7 @@ fun InAppChatScreen(
                                 messages.add(
                                     ChatMessage(
                                         id = m.optString("id", "$i"),
-                                        text = m.optString("messageBody", m.optString("message_body", "")),
+                                        text = m.optString("messageText", m.optString("messageBody", m.optString("message_body", ""))).let { if (it == "null") "" else it },
                                         isMe = senderRole == myRole,
                                         timestamp = m.optString("createdAt", "").take(16).replace("T", " ").ifBlank { "Synced" }
                                     )

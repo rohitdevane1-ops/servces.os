@@ -84,7 +84,7 @@ object ServiceRepository {
                     title = obj.optString("name", obj.optString("title", "Home Service")),
                     categoryId = obj.optString("categoryId", obj.optString("category_id", "")),
                     basePrice = basePrice,
-                    durationMinutes = obj.optInt("estimatedDurationMinutes", 60),
+                    durationMinutes = obj.optInt("estimated_duration_minutes", obj.optInt("estimatedDurationMinutes", 60)),
                     rating = 4.9,
                     reviewCount = 120,
                     imageUrl = obj.optString("imageUrl", ""),

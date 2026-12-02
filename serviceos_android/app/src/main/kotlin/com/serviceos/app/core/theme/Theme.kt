@@ -8,8 +8,8 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 
 data class ServiceOSExtraColors(
@@ -17,18 +17,36 @@ data class ServiceOSExtraColors(
     val rating: Color,
     val verified: Color,
     val warning: Color,
+    val headerNavy: Color,
+    val headerNavyLight: Color,
+    val freshGreen: Color,
+    val softMint: Color,
+    val alertOrange: Color,
+    val softOrange: Color,
+    val errorRed: Color,
+    val softError: Color,
+    val textSecondary: Color,
     val heroGradientStart: Color,
     val heroGradientEnd: Color
 )
 
-val LocalExtraColors = staticCompositionLocalOf {
+val LocalExtraColors = compositionLocalOf {
     ServiceOSExtraColors(
         border = DayBorder,
         rating = RatingAmber,
         verified = VerifiedEmerald,
         warning = WarningOrange,
-        heroGradientStart = Color(0xFFEEF2FF),
-        heroGradientEnd = Color(0xFFEDE9FE)
+        headerNavy = DeepNavyTeal,
+        headerNavyLight = DeepNavyTealLight,
+        freshGreen = FreshGreen,
+        softMint = SoftMint,
+        alertOrange = VibrantOrange,
+        softOrange = SoftOrange,
+        errorRed = ErrorRed,
+        softError = SoftErrorBg,
+        textSecondary = DayTextSecondary,
+        heroGradientStart = DeepNavyTeal,
+        heroGradientEnd = DeepNavyTealLight
     )
 }
 
@@ -55,7 +73,8 @@ fun ServiceOSTheme(
             onSecondary = Color.White,
             onBackground = onBackground,
             onSurface = onBackground,
-            outline = outline
+            outline = outline,
+            error = Color(0xFFF87171)
         )
     } else {
         lightColorScheme(
@@ -67,7 +86,8 @@ fun ServiceOSTheme(
             onSecondary = Color.White,
             onBackground = onBackground,
             onSurface = onBackground,
-            outline = outline
+            outline = outline,
+            error = ErrorRed
         )
     }
 
@@ -76,8 +96,17 @@ fun ServiceOSTheme(
         rating = RatingAmber,
         verified = VerifiedEmerald,
         warning = WarningOrange,
-        heroGradientStart = if (darkTheme) Color(0xFF0F172A) else Color(0xFFEEF2FF),
-        heroGradientEnd = if (darkTheme) Color(0xFF1E1B4B) else Color(0xFFEDE9FE)
+        headerNavy = if (darkTheme) NightHeader else DeepNavyTeal,
+        headerNavyLight = if (darkTheme) Color(0xFF0C2D3D) else DeepNavyTealLight,
+        freshGreen = FreshGreen,
+        softMint = if (darkTheme) Color(0xFF0A2E23) else SoftMint,
+        alertOrange = if (darkTheme) NightAccent else VibrantOrange,
+        softOrange = if (darkTheme) Color(0xFF2B180B) else SoftOrange,
+        errorRed = if (darkTheme) Color(0xFFF87171) else ErrorRed,
+        softError = if (darkTheme) Color(0xFF2B1215) else SoftErrorBg,
+        textSecondary = if (darkTheme) NightTextSecondary else DayTextSecondary,
+        heroGradientStart = if (darkTheme) NightHeader else DeepNavyTeal,
+        heroGradientEnd = if (darkTheme) Color(0xFF0C2D3D) else DeepNavyTealLight
     )
 
     CompositionLocalProvider(LocalExtraColors provides extraColors) {

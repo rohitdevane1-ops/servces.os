@@ -39,20 +39,20 @@ fun HeroBanner(
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 8.dp)
     ) {
-        // Vibrant Royal Indigo & Vivid Violet Hero Card (Day Vision Signature)
+        // Navy Emerald Service Pro Hero Card
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(bottom = 26.dp)
                 .height(210.dp)
-                .shadow(10.dp, RoundedCornerShape(26.dp), ambientColor = Color(0xFF4F46E5))
+                .shadow(10.dp, RoundedCornerShape(26.dp), ambientColor = extraColors.headerNavy)
                 .clip(RoundedCornerShape(26.dp))
                 .background(
                     brush = Brush.linearGradient(
                         colors = listOf(
-                            Color(0xFF4F46E5),
-                            Color(0xFF6366F1),
-                            Color(0xFF7C3AED)
+                            extraColors.headerNavy,
+                            extraColors.headerNavyLight,
+                            Color(0xFF087B59)
                         )
                     )
                 )

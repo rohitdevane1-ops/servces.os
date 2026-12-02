@@ -32,18 +32,50 @@ android {
         }
     }
 
-    buildTypes {
-        debug {
-            buildConfigField("String", "API_BASE_URL", "\"http://10.0.2.2:3000/api/v1\"")
+    flavorDimensions += "environment"
+    productFlavors {
+        create("demo") {
+            dimension = "environment"
+            applicationIdSuffix = ".demo"
+            versionNameSuffix = "-demo"
+            manifestPlaceholders["appName"] = "ServiceOS Demo"
             buildConfigField("Boolean", "DEMO_MODE", "true")
-        }
-        release {
             buildConfigField(
                 "String",
                 "API_BASE_URL",
-                "\"${System.getenv("ANDROID_API_BASE_URL") ?: "https://api.serviceos.ae/api/v1"}\""
+                "\"${System.getenv("ANDROID_DEMO_API_BASE_URL") ?: "https://backend-demo-production-9969c0cc.up.railway.app/api/v1"}\""
             )
+            buildConfigField("String", "GOOGLE_WEB_CLIENT_ID", "\"\"")
+            buildConfigField("String", "APPLE_CLIENT_ID", "\"\"")
+        }
+        create("prod") {
+            dimension = "environment"
+            manifestPlaceholders["appName"] = "ServiceOS"
             buildConfigField("Boolean", "DEMO_MODE", "false")
+            buildConfigField(
+                "String",
+                "API_BASE_URL",
+                "\"${System.getenv("ANDROID_API_BASE_URL") ?: "https://backend-prod-production-a0913f11.up.railway.app/api/v1"}\""
+            )
+            // Buyer configures their own Google Cloud Web Client ID & Apple Services ID before Play/App Store release
+            buildConfigField(
+                "String",
+                "GOOGLE_WEB_CLIENT_ID",
+                "\"${System.getenv("ANDROID_GOOGLE_WEB_CLIENT_ID") ?: ""}\""
+            )
+            buildConfigField(
+                "String",
+                "APPLE_CLIENT_ID",
+                "\"${System.getenv("ANDROID_APPLE_CLIENT_ID") ?: ""}\""
+            )
+        }
+    }
+
+    buildTypes {
+        debug {
+            // Uses productFlavor API_BASE_URL & DEMO_MODE
+        }
+        release {
             isMinifyEnabled = true
             isShrinkResources = true
             if (!System.getenv("ANDROID_KEYSTORE_PATH").isNullOrBlank()) {
@@ -91,6 +123,10 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.0")
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
     implementation("io.coil-kt:coil-compose:2.6.0")
+    implementation("androidx.credentials:credentials:1.2.2")
+    implementation("androidx.credentials:credentials-play-services-auth:1.2.2")
+    implementation("com.google.android.libraries.identity.googleid:googleid:1.1.0")
+    implementation("androidx.browser:browser:1.8.0")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")

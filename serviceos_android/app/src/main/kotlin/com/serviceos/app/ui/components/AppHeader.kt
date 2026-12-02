@@ -31,7 +31,7 @@ fun AppHeader(
     val extraColors = LocalExtraColors.current
 
     Surface(
-        color = MaterialTheme.colorScheme.surface,
+        color = extraColors.headerNavy,
         modifier = Modifier.fillMaxWidth()
     ) {
         Row(
@@ -46,7 +46,7 @@ fun AppHeader(
             Row(
                 modifier = Modifier
                     .clip(RoundedCornerShape(20.dp))
-                    .background(MaterialTheme.colorScheme.background)
+                    .background(Color.White.copy(alpha = 0.14f))
                     .clickable { onLocationClick() }
                     .padding(horizontal = 12.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically
@@ -54,7 +54,7 @@ fun AppHeader(
                 Icon(
                     imageVector = Icons.Default.LocationOn,
                     contentDescription = "Location",
-                    tint = MaterialTheme.colorScheme.primary,
+                    tint = extraColors.alertOrange,
                     modifier = Modifier.size(16.dp)
                 )
                 Spacer(modifier = Modifier.width(6.dp))
@@ -64,13 +64,13 @@ fun AppHeader(
                         fontWeight = FontWeight.Bold,
                         fontSize = 12.sp
                     ),
-                    color = MaterialTheme.colorScheme.onSurface
+                    color = Color.White
                 )
                 Spacer(modifier = Modifier.width(4.dp))
                 Icon(
                     imageVector = Icons.Default.KeyboardArrowDown,
                     contentDescription = "Expand",
-                    tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
+                    tint = Color.White.copy(alpha = 0.78f),
                     modifier = Modifier.size(16.dp)
                 )
             }
@@ -81,21 +81,21 @@ fun AppHeader(
                     Icon(
                         imageVector = Icons.Default.BrightnessMedium,
                         contentDescription = "Toggle Theme",
-                        tint = MaterialTheme.colorScheme.onSurface
+                        tint = Color.White
                     )
                 }
                 IconButton(onClick = onNotificationClick) {
                     BadgedBox(
                         badge = {
-                            Badge(containerColor = MaterialTheme.colorScheme.primary) {
-                                Text("2", color = Color.White)
+                            Badge(containerColor = extraColors.alertOrange) {
+                                Text("•", color = Color.White)
                             }
                         }
                     ) {
                         Icon(
                             imageVector = Icons.Default.Notifications,
                             contentDescription = "Notifications",
-                            tint = MaterialTheme.colorScheme.onSurface
+                            tint = Color.White
                         )
                     }
                 }

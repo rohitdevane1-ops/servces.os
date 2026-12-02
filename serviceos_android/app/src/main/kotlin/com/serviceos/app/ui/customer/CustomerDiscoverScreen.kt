@@ -36,7 +36,8 @@ fun CustomerDiscoverScreen(
     onBookService: (ServiceItem) -> Unit = {},
     onOpenBookings: () -> Unit = {},
     onOpenSupport: () -> Unit = {},
-    onOpenProfile: () -> Unit = {}
+    onOpenProfile: () -> Unit = {},
+    onOpenRoute: (String) -> Unit = {}
 ) {
     val categories by ServiceRepository.categoriesFlow.collectAsState()
     val featuredServices by ServiceRepository.featuredServicesFlow.collectAsState()
@@ -58,6 +59,8 @@ fun CustomerDiscoverScreen(
         topBar = {
             AppHeader(
                 locationTitle = "Select Service Location",
+                onLocationClick = { onOpenRoute("customer_saved_addresses") },
+                onNotificationClick = { onOpenRoute("customer_notifications") },
                 onThemeToggle = onThemeToggle
             )
         },
@@ -154,6 +157,18 @@ fun CustomerDiscoverScreen(
 
             item {
                 Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    SoChip("Emergency", false) { onOpenRoute("customer_emergency_booking") }
+                    SoChip("Top Pros", false) { onOpenRoute("customer_top_rated_techs") }
+                    SoChip("Offers", false) { onOpenRoute("customer_offers_list") }
+                    SoChip("AMC", false) { onOpenRoute("customer_amc_plans") }
+                }
+            }
+
+            item {
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp),
@@ -218,7 +233,20 @@ fun CustomerDiscoverScreen(
             }
 
             item {
-                TrustStrip(onClick = onSearchClick)
+                TrustStrip(onClick = { onOpenRoute("info_why_us") })
+            }
+
+            if (com.serviceos.app.BuildConfig.DEBUG) {
+                item {
+                    Box(modifier = Modifier.padding(horizontal = 16.dp)) {
+                        SoListRow(
+                            icon = Icons.Default.Apps,
+                            title = "Explore All 112 Mobile Screens",
+                            subtitle = "Customer, Technician & Info screen directory",
+                            onClick = { onOpenRoute("screen_directory") }
+                        )
+                    }
+                }
             }
 
             item {

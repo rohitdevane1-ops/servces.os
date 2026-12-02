@@ -1,5 +1,6 @@
 package com.serviceos.app
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -17,13 +18,39 @@ import com.serviceos.app.core.theme.ServiceOSTheme
 import com.serviceos.app.data.network.ApiClient
 import com.serviceos.app.data.repository.BookingRepository
 import com.serviceos.app.ui.debug.DebugScreenInspectorOverlay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+object AppleOAuthBridge {
+    private val _pendingToken = MutableStateFlow<String?>(null)
+    val pendingToken = _pendingToken.asStateFlow()
+
+    fun emitToken(token: String) {
+        _pendingToken.value = token
+    }
+
+    fun consume() {
+        _pendingToken.value = null
+    }
+}
 
 class MainActivity : ComponentActivity() {
+    private fun handleDeepLinkIntent(intent: Intent?) {
+        val data = intent?.data ?: return
+        if (data.scheme == "serviceos" && data.host == "auth") {
+            val idToken = data.getQueryParameter("id_token")
+            if (!idToken.isNullOrBlank()) {
+                AppleOAuthBridge.emitToken(idToken)
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         ApiClient.init(applicationContext, BuildConfig.API_BASE_URL)
         BookingRepository.init(applicationContext)
+        handleDeepLinkIntent(intent)
         setContent {
             var isDarkMode by rememberSaveable { mutableStateOf(false) }
 
@@ -47,5 +74,11 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleDeepLinkIntent(intent)
     }
 }
